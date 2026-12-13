@@ -16,8 +16,11 @@ paperscreen/
 ├── config.py               JSON configuration manager (atomic I/O)
 ├── signals.py              Cross-process journal manager (atomic I/O)
 ├── logger.py               Lightweight rotating file logger (< 2 MB)
-├── winlib.py               Raw Win32 ctypes bindings (Magnification, DXVA2, GDI, User32, CCD)
-├── color_matrix.py         Pure-Python 5x5 color matrix math & colorimetry
+├── ambient.py              Windows Ambient Light Sensor (WinRT LightSensor) & lux curve
+├── circadian.py            NOAA solar geometry, elevation & continuous twilight engine
+├── winlib.py               Raw Win32 ctypes bindings (Magnification, DXVA2, GDI, DWM, User32, CCD/ACM)
+├── mhc2.py                 Pure-Python ICC v4.3 + Microsoft MHC2 GPU calibration & WCS associator
+├── color_matrix.py         Pure-Python 5x5 matrix math, Bradford CAT, APCA & CIE S 026 metrics
 ├── paper_engine.py         High-level engine orchestration (apply, release, status)
 ├── backlight.py           Dual hardware backlight sync (DDC/CI + WMI)
 ├── cleartype.py            SystemParametersInfo font smoothing control
@@ -169,6 +172,7 @@ Configuration is stored in `%APPDATA%\PaperScreen\config.json`:
 ```json
 {
   "preset": "paper",
+  "color_science": "classic",
   "kelvin": 4400,
   "desaturation": 0.65,
   "black_floor": 0.10,
@@ -178,17 +182,29 @@ Configuration is stored in `%APPDATA%\PaperScreen\config.json`:
   "backlight_night": 30,
   "night_start_hour": 19,
   "night_end_hour": 7,
+  "invert_luminance": false,
   "grayscale_smoothing": false,
   "restore_backlight_on_exit": true,
   "breaks_enabled": true,
   "break_interval_minutes": 20,
   "break_duration_seconds": 20,
+  "break_blink_prompts": true,
   "smooth_transition_ms": 1000,
   "hotkey_toggle": true,
   "night_dim_matrix": false,
   "auto_pause_fullscreen": false,
   "excluded_apps": [],
+  "app_presets": {},
   "solar_circadian": false,
+  "circadian_continuous": true,
+  "bedtime_hour": 23,
+  "melanopic_guard": true,
+  "viewing_distance_cm": 60,
+  "screen_diagonal_in": 24.0,
+  "hardware_rgb_gain": false,
+  "content_adaptive_dimming": false,
+  "ambient_auto_brightness": false,
+  "monitor_offsets": {},
   "latitude": null,
   "longitude": null,
   "utc_offset_hours": null

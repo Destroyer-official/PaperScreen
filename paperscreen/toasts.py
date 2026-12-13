@@ -11,7 +11,8 @@ plain Python without winrt wheels; this keeps the zero-dependency promise).
 from __future__ import annotations
 
 import subprocess
-from typing import Optional
+import threading
+from typing import Callable, Optional
 
 _PS_TEMPLATE = r"""
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -61,4 +62,22 @@ def show(title: str, body: str, reminder: bool = False) -> bool:
         return False
 
 
-__all__ = ["show"]
+def show_async(
+    title: str,
+    body: str,
+    reminder: bool = False,
+    on_done: Optional[Callable[[bool], None]] = None,
+) -> None:
+    """Dispatch a toast notification on a daemon thread so callers never block."""
+    def _worker():
+        ok = show(title, body, reminder=reminder)
+        if on_done is not None:
+            try:
+                on_done(ok)
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+__all__ = ["show", "show_async"]

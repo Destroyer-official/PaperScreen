@@ -7,7 +7,19 @@ import json
 import os
 import sys
 
-from . import backlight, breaks, cleartype, color_matrix, config, logger, paper_engine, signals
+from . import (
+    ambient,
+    backlight,
+    breaks,
+    circadian,
+    cleartype,
+    color_matrix,
+    config,
+    logger,
+    mhc2,
+    paper_engine,
+    signals,
+)
 
 
 def _print(obj) -> None:
@@ -47,7 +59,8 @@ def main(argv=None) -> int:
     p_off = sub.add_parser("off", help="restore normal display")
 
     sub.add_parser("status", help="current engine + monitor state")
-    sub.add_parser("monitors", help="list monitors and DDC/WMI brightness")
+    p_mon = sub.add_parser("monitors", help="list monitors and DDC/WMI brightness")
+    p_mon.add_argument("--vcp", action="store_true", help="include DDC/CI VCP contrast & RGB gain registers")
 
     p_br = sub.add_parser("break", help="run 20-20-20 break timer")
     p_br.add_argument("--interval", type=int, default=None, help="minutes between breaks")
@@ -59,12 +72,30 @@ def main(argv=None) -> int:
     p_doc = sub.add_parser("doctor", help="diagnose APIs, DDC, HDR, matrix round-trip, restore")
     p_doc.add_argument("--repair", action="store_true", help="repair display state, restore unrestored backlight/smoothing, reset matrix to identity")
 
-    p_matrix = sub.add_parser("matrix", help="preview a preset matrix")
+    p_matrix = sub.add_parser("matrix", help="preview a preset matrix and ergonomics telemetry")
     p_matrix.add_argument(
         "--preset",
-        choices=["paper", "sepia", "warm_reading", "eink", "eink_warm", "amber_candle", "nightpaper", "inverted_paper", "off"],
+        choices=["paper", "sepia", "warm_reading", "eink", "eink_warm", "amber_candle", "nightpaper", "inverted_paper", "custom", "off"],
         default="paper",
     )
+    p_matrix.add_argument(
+        "--science",
+        choices=["classic", "bradford"],
+        default=None,
+        help="white-point adaptation model (classic or CIE 1931 Bradford CAT)",
+    )
+
+    sub.add_parser("circadian", help="show NOAA solar elevation, twilight phase, and circadian targets")
+    sub.add_parser("ambient", help="read Windows Ambient Light Sensor (lux) and brightness recommendation")
+
+    p_prof = sub.add_parser("profile", help="Windows 11 GPU MHC2 ICC profile engine (per-monitor / HDR-ready)")
+    p_prof.add_argument("--preset", choices=["paper", "sepia", "warm_reading", "eink", "eink_warm", "amber_candle", "nightpaper"], default="paper")
+    p_prof.add_argument("--export", metavar="PATH", default=None, help="export ICC v4+MHC2 .icm file")
+    p_prof.add_argument("--apply", action="store_true", help="install and associate MHC2 ICC profile with display target")
+    p_prof.add_argument("--reset", action="store_true", help="disassociate and uninstall PaperScreen MHC2 profiles")
+    p_prof.add_argument("--list", action="store_true", help="list CCD display targets for profile association")
+    p_prof.add_argument("--target", type=int, default=0, help="display target index (default 0)")
+    p_prof.add_argument("--hdr", action="store_true", help="associate as Advanced Color / HDR profile")
 
     p_auto = sub.add_parser("autostart", help="start paper mode + break timer when you log in")
     p_auto.add_argument("--enable", action="store_true")
@@ -99,7 +130,7 @@ def main(argv=None) -> int:
         return daemon.daemon_main()
 
     if args.command in ("cycle", "next"):
-        from . import daemon
+        from . import daemon, tray, winlib
         st = paper_engine.status()
         if st.get("engine_active"):
             cur = st.get("preset") or "paper"
@@ -109,6 +140,7 @@ def main(argv=None) -> int:
             except ValueError:
                 next_preset = daemon.CYCLE_PRESETS[0]
             signals.update(active=True, preset=next_preset)
+            winlib.post_tray_command(tray.CMD_HEADER)
             print(f"PaperScreen cycled to {next_preset.title()}.")
         else:
             report = paper_engine.apply()
@@ -143,7 +175,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "monitors":
-        _print(backlight.list_monitors())
+        _print(backlight.list_monitors(include_vcp=getattr(args, "vcp", False)))
         return 0
 
     if args.command == "config":
@@ -192,14 +224,64 @@ def main(argv=None) -> int:
     if args.command == "doctor":
         return doctor(repair=getattr(args, "repair", False))
 
+    if args.command == "circadian":
+        _print(circadian.circadian_state())
+        return 0
+
+    if args.command == "ambient":
+        _print(ambient.status())
+        return 0
+
+    if args.command == "profile":
+        if args.list:
+            _print(mhc2.enumerate_display_targets())
+            return 0
+        if args.reset:
+            _print(mhc2.reset_profiles())
+            return 0
+        if args.export:
+            out_p = mhc2.export_profile(args.export, preset_name=args.preset)
+            _print({"exported": out_p, "preset": args.preset})
+            return 0
+        if args.apply:
+            res = mhc2.install_and_associate(
+                preset_name=args.preset,
+                target_index=args.target,
+                advanced_color=args.hdr,
+            )
+            _print(res)
+            return 0 if res.get("ok") else 1
+        _print(mhc2.enumerate_display_targets())
+        return 0
+
     if args.command == "matrix":
-        m = color_matrix.preset(args.preset)
-        print(f"preset {args.preset!r}:")
+        cfg_now = config.load()
+        sci = args.science or cfg_now.get("color_science", "classic")
+        m = color_matrix.preset(args.preset, color_science=sci)
+        erg = color_matrix.analyze_matrix(m)
+        bri = cfg_now.get("backlight_night") if config.is_night() else cfg_now.get("backlight_day")
+        medi = color_matrix.estimate_ocular_medi(
+            m,
+            backlight_pct=float(bri or 60),
+            viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
+            screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
+        )
+        print(f"preset {args.preset!r} (color_science={sci!r}):")
         for row in m:
             print("  " + " ".join(f"{v:6.3f}" for v in row))
-        print("  black ->", tuple(round(v, 3) for v in color_matrix.apply_matrix(m, (0, 0, 0))))
-        print("  white ->", tuple(round(v, 3) for v in color_matrix.apply_matrix(m, (1, 1, 1))))
-        print("  gray  ->", tuple(round(v, 3) for v in color_matrix.apply_matrix(m, (0.5, 0.5, 0.5))))
+        print(f"  black -> {erg['black_rgb']} ({erg['black_hex']})")
+        print(f"  white -> {erg['white_rgb']} ({erg['white_hex']})")
+        print(f"  gray  -> {erg['gray_rgb']}")
+        print(
+            f"  ergonomics -> APCA Lc={erg['apca_lc']} ({erg['comfort_grade']}), "
+            f"WCAG2={erg['wcag2_ratio']}:1, "
+            f"CIE S 026 mDER={erg['melanopic_der']} "
+            f"(melanopic reduction={erg['melanopic_reduction_pct']}%)"
+        )
+        print(
+            f"  ocular mEDI -> {medi['ocular_medi_lux']} lux at {cfg_now.get('viewing_distance_cm', 60)} cm "
+            f"(Brown 2022 <=10 lux evening target: {'PASS' if medi['brown_evening_compliant'] else 'EXCEEDS'})"
+        )
         return 0
 
     if args.command == "log":
@@ -297,6 +379,14 @@ def doctor(repair: bool = False) -> int:
         except Exception as exc:
             print(f"[warn] Font smoothing restore: {exc}")
 
+        # 3b) Reset any installed MHC2 ICC profiles
+        try:
+            prof_rep = mhc2.reset_profiles()
+            if prof_rep.get("removed"):
+                print(f"[ok] Removed PaperScreen MHC2 profiles: {prof_rep['removed']}")
+        except Exception as exc:
+            print(f"[warn] MHC2 profile reset: {exc}")
+
         # 4) Normalize journal state
         signals.update(active=False, pid=None, status="repaired")
         print("[ok] Persistent state journal normalized (active=False)")
@@ -343,19 +433,43 @@ def doctor(repair: bool = False) -> int:
     except Exception as exc:
         print(f"[warn] Backlight hardware enumeration: {exc}")
 
-    # 4) HDR / Advanced Color
+    # 4) HDR / Windows 11 ACM / Advanced Color
     try:
         hdr_info = winlib.get_advanced_color_info()
         if hdr_info:
             for h in hdr_info:
-                if h["hdr_enabled"]:
-                    print(f"[warn] monitor {h['name']!r}: HDR is active ({h['bits_per_channel']}-bit) - DWM wide color mapping")
+                mode = h.get("active_color_mode", "HDR" if h.get("hdr_enabled") else "SDR")
+                nits = h.get("sdr_white_level_nits")
+                nits_str = f", SDR white={nits} nits" if nits is not None else ""
+                if h.get("hdr_enabled"):
+                    print(
+                        f"[warn] monitor {h['name']!r}: {mode} active ({h['bits_per_channel']}-bit{nits_str}) "
+                        "- GPU HDR tone-mapping may alter 8-bit Magnification matrices"
+                    )
+                elif h.get("acm_enabled"):
+                    print(
+                        f"[info] monitor {h['name']!r}: Windows 11 ACM/WCG active ({h['bits_per_channel']}-bit{nits_str}) "
+                        "- DWM wide-gamut clamping engaged"
+                    )
                 else:
-                    print(f"[ok] monitor {h['name']!r}: SDR ({h['bits_per_channel']}-bit) optimal for matrix transformation")
+                    print(f"[ok] monitor {h['name']!r}: {mode} ({h['bits_per_channel']}-bit{nits_str}) optimal for matrix transformation")
         else:
             print("[info] advanced color query not supported or no paths found (defaulting to SDR)")
     except Exception as exc:
         print(f"[info] HDR query: {exc}")
+
+    # 4b) Ambient Light Sensor (ALS)
+    try:
+        als = ambient.status()
+        if als["available"]:
+            print(
+                f"[ok] ambient light sensor: {als['lux']} lux ({als['environment']}) "
+                f"-> recommended brightness {als['recommended_brightness']}%"
+            )
+        else:
+            print("[info] ambient light sensor: none detected (normal on external desktop monitors)")
+    except Exception as exc:
+        print(f"[info] ambient light sensor query: {exc}")
 
     # 5) font smoothing
     try:
@@ -389,6 +503,8 @@ def doctor(repair: bool = False) -> int:
                     conflicts.append("Windows Color Filter is active — Magnification API conflict!")
         except OSError:
             pass
+        if winlib.is_windows_night_light_active():
+            conflicts.append("Windows Night Light is active — stacked gamma warmth transform!")
     except Exception:
         pass
     if conflicts:

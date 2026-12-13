@@ -81,22 +81,37 @@ def _extract_original(val) -> Optional[int]:
     return None
 
 
-def list_monitors() -> List[dict]:
-    """Info dict per monitor (current brightness if readable)."""
+def list_monitors(include_vcp: bool = False) -> List[dict]:
+    """Info dict per monitor (current brightness and optional VCP contrast/RGB gains)."""
     out = []
     try:
         with winlib.open_physical_monitors() as opened:
-            for i, (handle, name) in enumerate(opened):
+            for i, item in enumerate(opened):
+                handle, name = item[0], item[1]
                 cur = winlib.ddc_get_brightness(handle)
                 if i > 0:
                     time.sleep(0.05)  # I2C recovery between monitors
-                out.append({
+                entry = {
                     "id": f"{name} #{i+1}",
                     "name": name,
                     "brightness": cur,
                     "ddc": cur is not None,
                     "method": "ddc" if cur is not None else "unsupported",
-                })
+                }
+                if include_vcp:
+                    vcp_info = {}
+                    for label, code in (
+                        ("contrast", winlib.VCP_CONTRAST),
+                        ("red_gain", winlib.VCP_RED_GAIN),
+                        ("green_gain", winlib.VCP_GREEN_GAIN),
+                        ("blue_gain", winlib.VCP_BLUE_GAIN),
+                    ):
+                        val = winlib.ddc_get_vcp(handle, code)
+                        if val is not None:
+                            vcp_info[label] = {"current": val[0], "max": val[1]}
+                        time.sleep(0.02)
+                    entry["vcp"] = vcp_info
+                out.append(entry)
     except PaperAPIError as exc:
         logger.warn(f"Failed to enumerate DDC monitors: {exc}")
 
@@ -114,11 +129,32 @@ def list_monitors() -> List[dict]:
     return out
 
 
-def set_brightness(level: int, remember: bool = True, rollback_on_failure: bool = False) -> dict:
+def _resolve_monitor_level(base_level: int, offsets: Optional[dict], key: str, name: str = "") -> int:
+    """Compute per-monitor clamped brightness 0..100 with optional offset dict."""
+    if not isinstance(offsets, dict) or not offsets:
+        return base_level
+    delta = offsets.get(key)
+    if delta is None and name:
+        delta = offsets.get(name, 0)
+    if delta is None:
+        delta = 0
+    try:
+        return max(0, min(100, int(base_level) + int(delta)))
+    except (TypeError, ValueError):
+        return base_level
+
+
+def set_brightness(
+    level: int,
+    remember: bool = True,
+    rollback_on_failure: bool = False,
+    offsets: Optional[dict] = None,
+) -> dict:
     """Set brightness 0..100 on all DDC/WMI monitors. Returns report.
 
     Remembers previous values in on-disk journal so `paperscreen off` restores them.
     Keys monitors uniquely by compound ID so identical models do not collide.
+    Optional ``offsets`` maps monitor IDs (e.g. ``"Dell U2720Q #1"``) or names to -50..+50 deltas.
     If rollback_on_failure is True, rolls back already changed monitors if a subsequent monitor fails.
     """
     global _LAST_SET_TIME, _LAST_SET_LEVEL
@@ -128,7 +164,8 @@ def set_brightness(level: int, remember: bool = True, rollback_on_failure: bool 
     with _BACKLIGHT_LOCK:
         now = time.monotonic()
         # Trailing-edge deduplication: skip redundant write if same level requested within 150ms
-        if level == _LAST_SET_LEVEL and (now - _LAST_SET_TIME) < 0.15:
+        # (Bypass debounce when per-monitor offsets are supplied so offset calibration updates immediately.)
+        if not offsets and level == _LAST_SET_LEVEL and (now - _LAST_SET_TIME) < 0.15:
             report["skipped"].append({"reason": "debounced"})
             return report
 
@@ -144,30 +181,31 @@ def set_brightness(level: int, remember: bool = True, rollback_on_failure: bool 
                     handle, name = item[0], item[1]
                     dev_id = getattr(item, "device_id", "")
                     key = f"{name} #{i+1}"
+                    mon_level = _resolve_monitor_level(level, offsets, key, name)
                     prev = winlib.ddc_get_brightness(handle)
                     time.sleep(0.05)  # I2C recovery window between read and write
                     if prev is None:
                         report["failed"].append({"name": key, "reason": "read brightness failed"})
                         continue
-                    if prev == level:
-                        report["skipped"].append({"name": key, "reason": "already_at_level", "brightness": level})
+                    if prev == mon_level:
+                        report["skipped"].append({"name": key, "reason": "already_at_level", "brightness": mon_level})
                         if remember and key not in previous_by_key:
                             previous_by_key[key] = {
                                 "original": prev,
                                 "status": "active",
-                                "set_level": level,
+                                "set_level": mon_level,
                                 "device_id": dev_id,
                                 "name": name,
                             }
                         continue
-                    if winlib.ddc_set_brightness(handle, level):
+                    if winlib.ddc_set_brightness(handle, mon_level):
                         time.sleep(0.15)  # DDC write settling time for monitor microcontroller
-                        report["set"].append({"name": key, "from": prev, "to": level, "method": "ddc"})
+                        report["set"].append({"name": key, "from": prev, "to": mon_level, "method": "ddc"})
                         if remember and key not in previous_by_key:
                             previous_by_key[key] = {
                                 "original": prev,
                                 "status": "active",
-                                "set_level": level,
+                                "set_level": mon_level,
                                 "device_id": dev_id,
                                 "name": name,
                             }
@@ -199,14 +237,15 @@ def set_brightness(level: int, remember: bool = True, rollback_on_failure: bool 
     wmi_prev = _wmi_get_brightness()
     if wmi_prev is not None:
         wmi_key = "Internal Display #1"
-        if wmi_prev == level:
-            report["skipped"].append({"name": wmi_key, "reason": "already_at_level", "brightness": level})
+        wmi_level = _resolve_monitor_level(level, offsets, wmi_key, "Internal Laptop Display")
+        if wmi_prev == wmi_level:
+            report["skipped"].append({"name": wmi_key, "reason": "already_at_level", "brightness": wmi_level})
             if remember and wmi_key not in previous_by_key:
-                previous_by_key[wmi_key] = {"original": wmi_prev, "status": "active", "set_level": level}
-        elif _wmi_set_brightness(level):
-            report["set"].append({"name": wmi_key, "from": wmi_prev, "to": level, "method": "wmi"})
+                previous_by_key[wmi_key] = {"original": wmi_prev, "status": "active", "set_level": wmi_level}
+        elif _wmi_set_brightness(wmi_level):
+            report["set"].append({"name": wmi_key, "from": wmi_prev, "to": wmi_level, "method": "wmi"})
             if remember and wmi_key not in previous_by_key:
-                previous_by_key[wmi_key] = {"original": wmi_prev, "status": "active", "set_level": level}
+                previous_by_key[wmi_key] = {"original": wmi_prev, "status": "active", "set_level": wmi_level}
         else:
             report["failed"].append({"name": wmi_key, "reason": "WMI set brightness failed"})
 
@@ -302,15 +341,120 @@ def restore() -> dict:
     return report
 
 
+def set_rgb_gains(gains_rgb: tuple, remember: bool = True) -> dict:
+    """Set hardware monitor RGB gains (0x16/0x18/0x1A) proportionally on supported DDC monitors.
+
+    Saves baseline per-monitor VCP gains transactionally in `state.json` (`vcp_rgb_previous`)
+    so `restore_rgb_gains()` / `restore()` / `doctor --repair` always reverts hardware OSD state.
+    """
+    r_scale, g_scale, b_scale = (max(0.1, min(1.0, float(x))) for x in gains_rgb)
+    report = {"requested": (round(r_scale, 3), round(g_scale, 3), round(b_scale, 3)), "set": [], "skipped": []}
+
+    with _BACKLIGHT_LOCK:
+        journal = signals.load()
+        prev_map = dict(journal.get("vcp_rgb_previous", {}))
+        try:
+            with winlib.open_physical_monitors() as opened:
+                for i, item in enumerate(opened):
+                    handle, name = item[0], item[1]
+                    dev_id = getattr(item, "device_id", "")
+                    key = f"{name} #{i+1}"
+
+                    r_cur = winlib.ddc_get_vcp(handle, winlib.VCP_RED_GAIN)
+                    g_cur = winlib.ddc_get_vcp(handle, winlib.VCP_GREEN_GAIN)
+                    b_cur = winlib.ddc_get_vcp(handle, winlib.VCP_BLUE_GAIN)
+                    if not (r_cur and g_cur and b_cur):
+                        report["skipped"].append({"name": key, "reason": "vcp_rgb_unsupported"})
+                        continue
+
+                    if key not in prev_map:
+                        prev_map[key] = {
+                            "r": r_cur[0], "g": g_cur[0], "b": b_cur[0],
+                            "device_id": dev_id, "name": name,
+                        }
+                    base = prev_map[key]
+                    target_r = max(1, int(round(base["r"] * r_scale)))
+                    target_g = max(1, int(round(base["g"] * g_scale)))
+                    target_b = max(1, int(round(base["b"] * b_scale)))
+
+                    ok_r = True if r_cur[0] == target_r else winlib.ddc_set_vcp(handle, winlib.VCP_RED_GAIN, target_r)
+                    time.sleep(0.03)
+                    ok_g = True if g_cur[0] == target_g else winlib.ddc_set_vcp(handle, winlib.VCP_GREEN_GAIN, target_g)
+                    time.sleep(0.03)
+                    ok_b = True if b_cur[0] == target_b else winlib.ddc_set_vcp(handle, winlib.VCP_BLUE_GAIN, target_b)
+                    time.sleep(0.03)
+
+                    if ok_r and ok_g and ok_b:
+                        report["set"].append({"name": key, "rgb": (target_r, target_g, target_b)})
+                    else:
+                        report["skipped"].append({"name": key, "reason": "vcp_write_partial_or_failed"})
+        except PaperAPIError as exc:
+            logger.warn(f"DDC set_rgb_gains error: {exc}")
+
+        if remember and report["set"]:
+            signals.update(vcp_rgb_previous=prev_map)
+    return report
+
+
+def restore_rgb_gains() -> dict:
+    """Restore hardware monitor RGB gains (0x16/0x18/0x1A) from journal."""
+    report = {"restored": [], "failed": []}
+    journal = signals.load()
+    prev_map = dict(journal.get("vcp_rgb_previous", {}))
+    if not prev_map:
+        return report
+
+    restored_keys = set()
+    try:
+        with winlib.open_physical_monitors() as opened:
+            for i, item in enumerate(opened):
+                handle, name = item[0], item[1]
+                dev_id = getattr(item, "device_id", "")
+                key = f"{name} #{i+1}"
+                entry = prev_map.get(key)
+                matched = key
+                if entry is None and dev_id:
+                    for k, v in list(prev_map.items()):
+                        if isinstance(v, dict) and v.get("device_id") == dev_id and k not in restored_keys:
+                            entry, matched = v, k
+                            break
+                if not isinstance(entry, dict):
+                    continue
+                ok_all = True
+                for ch_k, code in (("r", winlib.VCP_RED_GAIN), ("g", winlib.VCP_GREEN_GAIN), ("b", winlib.VCP_BLUE_GAIN)):
+                    if ch_k in entry:
+                        if not winlib.ddc_set_vcp(handle, code, int(entry[ch_k])):
+                            ok_all = False
+                        time.sleep(0.03)
+                if ok_all:
+                    report["restored"].append({"name": matched, "rgb": (entry.get("r"), entry.get("g"), entry.get("b"))})
+                    restored_keys.add(matched)
+                else:
+                    report["failed"].append({"name": matched, "reason": "vcp_restore_failed"})
+    except PaperAPIError as exc:
+        logger.warn(f"DDC restore_rgb_gains error: {exc}")
+
+    for rk in restored_keys:
+        prev_map.pop(rk, None)
+    signals.update(vcp_rgb_previous=prev_map if prev_map else None)
+    return report
+
+
 def repair() -> dict:
-    """Scan journal for unrestored/pending backlight records and attempt restoration."""
-    return restore()
+    """Scan journal for unrestored/pending backlight and VCP RGB records and attempt restoration."""
+    rep = restore()
+    vcp_rep = restore_rgb_gains()
+    if vcp_rep["restored"] or vcp_rep["failed"]:
+        rep["vcp_rgb"] = vcp_rep
+    return rep
 
 
 __all__ = [
     "MonitorBrightness",
     "list_monitors",
     "set_brightness",
+    "set_rgb_gains",
+    "restore_rgb_gains",
     "restore",
     "repair",
 ]

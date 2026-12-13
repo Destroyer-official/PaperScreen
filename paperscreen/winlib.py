@@ -97,6 +97,7 @@ _dxva2: Optional[ctypes.WinDLL] = None
 _mag: Optional[ctypes.WinDLL] = None
 _gdi32: Optional[ctypes.WinDLL] = None
 _shell32: Optional[ctypes.WinDLL] = None
+_dwmapi: Optional[ctypes.WinDLL] = None
 
 
 def kernel32() -> ctypes.WinDLL:
@@ -221,6 +222,13 @@ def shell32() -> ctypes.WinDLL:
     if _shell32 is None:
         _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     return _shell32
+
+
+def dwmapi() -> ctypes.WinDLL:
+    global _dwmapi
+    if _dwmapi is None:
+        _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    return _dwmapi
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +458,14 @@ def ddc_set_brightness(handle: int, level: int) -> bool:
     return ok
 
 
+VCP_BRIGHTNESS = 0x10
+VCP_CONTRAST = 0x12
+VCP_COLOR_PRESET = 0x14
+VCP_RED_GAIN = 0x16
+VCP_GREEN_GAIN = 0x18
+VCP_BLUE_GAIN = 0x1A
+
+
 def ddc_get_contrast(handle: int) -> Optional[int]:
     dll = dxva2()
     try:
@@ -469,6 +485,42 @@ def ddc_get_contrast(handle: int) -> Optional[int]:
     if hi <= lo:
         return cur
     return int(round((cur - lo) * 100.0 / (hi - lo)))
+
+
+def ddc_get_vcp(handle: int, vcp_code: int) -> Optional[Tuple[int, int]]:
+    """Query VESA MCCS VCP feature via GetVCPFeatureAndVCPFeatureReply -> (current, max) or None."""
+    try:
+        dll = dxva2()
+        dll.GetVCPFeatureAndVCPFeatureReply.restype = wintypes.BOOL
+        dll.GetVCPFeatureAndVCPFeatureReply.argtypes = [
+            wintypes.HANDLE,
+            wintypes.BYTE,
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        cur = wintypes.DWORD()
+        mx = wintypes.DWORD()
+        if not dll.GetVCPFeatureAndVCPFeatureReply(
+            handle, wintypes.BYTE(int(vcp_code) & 0xFF), None, ctypes.byref(cur), ctypes.byref(mx)
+        ):
+            return None
+        return (int(cur.value), int(mx.value))
+    except Exception:
+        return None
+
+
+def ddc_set_vcp(handle: int, vcp_code: int, new_value: int) -> bool:
+    """Set VESA MCCS VCP feature via dxva2 SetVCPFeature."""
+    try:
+        dll = dxva2()
+        dll.SetVCPFeature.restype = wintypes.BOOL
+        dll.SetVCPFeature.argtypes = [wintypes.HANDLE, wintypes.BYTE, wintypes.DWORD]
+        return bool(
+            dll.SetVCPFeature(handle, wintypes.BYTE(int(vcp_code) & 0xFF), wintypes.DWORD(max(0, int(new_value))))
+        )
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -584,12 +636,18 @@ def set_gamma_ramp(gains_rgb: Tuple[float, float, float], lift: float = 0.0) -> 
 
 
 # ---------------------------------------------------------------------------
-# Advanced Color / HDR Detection (Windows 10 1709+ / Windows 11 CCD API)
+# Advanced Color / HDR / ACM Detection (Windows 10 1709+ / Windows 11 24H2 CCD API)
 # ---------------------------------------------------------------------------
 
 QDC_ONLY_ACTIVE_PATHS = 0x0002
 DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
 DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9
+DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL = 11
+DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15
+
+DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR = 0
+DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG = 1
+DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR = 2
 
 
 class LUID(ctypes.Structure):
@@ -663,10 +721,29 @@ class DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO(ctypes.Structure):
     ]
 
 
-def get_advanced_color_info() -> List[dict]:
-    """Query HDR / Advanced Color state for all active displays.
+class DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2(ctypes.Structure):
+    _fields_ = [
+        ("header", DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("value", wintypes.DWORD),
+        ("colorEncoding", wintypes.DWORD),
+        ("bitsPerColorChannel", wintypes.DWORD),
+        ("activeColorMode", wintypes.DWORD),
+    ]
 
-    Returns a list of dicts with display name, HDR support, and active HDR status.
+
+class DISPLAYCONFIG_SDR_WHITE_LEVEL(ctypes.Structure):
+    _fields_ = [
+        ("header", DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("SDRWhiteLevel", wintypes.ULONG),
+    ]
+
+
+def get_advanced_color_info() -> List[dict]:
+    """Query HDR, Windows 11 ACM (WCG), and SDR White Level for all active displays.
+
+    Tries Windows 11 24H2 DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 first to distinguish
+    SDR vs WCG/ACM vs HDR, falling back to legacy GET_ADVANCED_COLOR_INFO on Windows 10.
+    Also queries DISPLAYCONFIG_SDR_WHITE_LEVEL to report effective SDR content nits.
     """
     if not IS_WINDOWS:
         return []
@@ -703,6 +780,43 @@ def get_advanced_color_info() -> List[dict]:
         name_ok = u32.DisplayConfigGetDeviceInfo(ctypes.byref(target_name)) == 0
         m_name = target_name.monitorFriendlyDeviceName if name_ok else f"Display {i+1}"
 
+        # Query SDR white level (nits = (SDRWhiteLevel / 1000) * 80)
+        sdr_nits: Optional[float] = None
+        sdr_info = DISPLAYCONFIG_SDR_WHITE_LEVEL()
+        sdr_info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
+        sdr_info.header.size = ctypes.sizeof(DISPLAYCONFIG_SDR_WHITE_LEVEL)
+        sdr_info.header.adapterId = p.targetInfo.adapterId
+        sdr_info.header.id = p.targetInfo.id
+        if u32.DisplayConfigGetDeviceInfo(ctypes.byref(sdr_info)) == 0 and sdr_info.SDRWhiteLevel > 0:
+            sdr_nits = round((sdr_info.SDRWhiteLevel / 1000.0) * 80.0, 1)
+
+        # Prefer Windows 11 24H2 INFO_2 (type 15)
+        color_info2 = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2()
+        color_info2.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2
+        color_info2.header.size = ctypes.sizeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2)
+        color_info2.header.adapterId = p.targetInfo.adapterId
+        color_info2.header.id = p.targetInfo.id
+        if u32.DisplayConfigGetDeviceInfo(ctypes.byref(color_info2)) == 0:
+            val = color_info2.value
+            mode_val = color_info2.activeColorMode
+            mode_name = (
+                "HDR"
+                if mode_val == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR
+                else ("WCG/ACM" if mode_val == DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG else "SDR")
+            )
+            displays.append({
+                "name": m_name,
+                "hdr_supported": bool(val & 0x10) or bool(val & 0x01),
+                "hdr_enabled": mode_val == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR or bool(val & 0x20),
+                "acm_supported": bool(val & 0x40),
+                "acm_enabled": mode_val == DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG or bool(val & 0x80),
+                "active_color_mode": mode_name,
+                "sdr_white_level_nits": sdr_nits,
+                "bits_per_channel": color_info2.bitsPerColorChannel,
+            })
+            continue
+
+        # Fallback: Windows 10 / pre-24H2 INFO (type 9)
         color_info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO()
         color_info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
         color_info.header.size = ctypes.sizeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)
@@ -710,10 +824,15 @@ def get_advanced_color_info() -> List[dict]:
         color_info.header.id = p.targetInfo.id
         if u32.DisplayConfigGetDeviceInfo(ctypes.byref(color_info)) == 0:
             val = color_info.value
+            adv_on = bool(val & 0x02)
             displays.append({
                 "name": m_name,
                 "hdr_supported": bool(val & 0x01),
-                "hdr_enabled": bool(val & 0x02),
+                "hdr_enabled": adv_on,
+                "acm_supported": False,
+                "acm_enabled": False,
+                "active_color_mode": "HDR" if adv_on else "SDR",
+                "sdr_white_level_nits": sdr_nits,
                 "bits_per_channel": color_info.bitsPerColorChannel,
             })
         else:
@@ -721,6 +840,10 @@ def get_advanced_color_info() -> List[dict]:
                 "name": m_name,
                 "hdr_supported": False,
                 "hdr_enabled": False,
+                "acm_supported": False,
+                "acm_enabled": False,
+                "active_color_mode": "SDR",
+                "sdr_white_level_nits": sdr_nits,
                 "bits_per_channel": 8,
             })
     return displays
@@ -836,6 +959,199 @@ def get_foreground_process_name() -> str:
     return ""
 
 
+def is_windows_night_light_active() -> bool:
+    """Check if Windows 10/11 built-in Night Light is currently active via CloudStore registry."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        import winreg
+        paths = (
+            r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
+            r"\default$windows.data.bluelightreduction.bluelightreductionstate"
+            r"\windows.data.bluelightreduction.bluelightreductionstate",
+            r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\Cache\DefaultAccount"
+            r"\$$windows.data.bluelightreduction.bluelightreductionstate\Current",
+        )
+        for p in paths:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, p) as k:
+                    data, _ = winreg.QueryValueEx(k, "Data")
+                    if isinstance(data, (bytes, bytearray)) and len(data) > 18:
+                        if data[18] == 0x15:
+                            return True
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def get_user_notification_state() -> Optional[int]:
+    """Query SHQueryUserNotificationState -> int (1=NOT_PRESENT, 2=BUSY, 3=D3D_FULL_SCREEN, 4=PRESENTATION, 5=ACCEPTS_NOTIFICATIONS, 6=QUIET_TIME, 7=APP)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        s32 = shell32()
+        if hasattr(s32, "SHQueryUserNotificationState"):
+            p_state = wintypes.DWORD()
+            if s32.SHQueryUserNotificationState(ctypes.byref(p_state)) == 0:
+                return int(p_state.value)
+    except Exception:
+        pass
+    return None
+
+
+def _hex_to_colorref(hex_color: str) -> int:
+    """Convert '#RRGGBB' to Win32 COLORREF (0x00BBGGRR)."""
+    h = hex_color.lstrip("#")
+    r = int(h[0:2], 16)
+    g = int(h[2:4], 16)
+    b = int(h[4:6], 16)
+    return (b << 16) | (g << 8) | r
+
+
+def apply_win11_window_style(
+    hwnd: int,
+    caption_hex: str = "#EFECE4",
+    text_hex: str = "#2D2926",
+    border_hex: str = "#D8D2C5",
+) -> bool:
+    """Apply Windows 11 DWM rounded corners and custom parchment titlebar chrome."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        dwm = dwmapi()
+        dwm.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+        ]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        DWMWA_WINDOW_CORNER_PREFERENCE = 33
+        DWMWA_BORDER_COLOR = 34
+        DWMWA_CAPTION_COLOR = 35
+        DWMWA_TEXT_COLOR = 36
+        DWMWCP_ROUND = 2
+
+        pref = wintypes.DWORD(DWMWCP_ROUND)
+        dwm.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref))
+
+        cap = wintypes.DWORD(_hex_to_colorref(caption_hex))
+        txt = wintypes.DWORD(_hex_to_colorref(text_hex))
+        brd = wintypes.DWORD(_hex_to_colorref(border_hex))
+        dwm.DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ctypes.byref(cap), ctypes.sizeof(cap))
+        dwm.DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, ctypes.byref(txt), ctypes.sizeof(txt))
+        dwm.DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ctypes.byref(brd), ctypes.sizeof(brd))
+        return True
+    except Exception:
+        return False
+
+
+def sample_screen_apl(grid_size: int = 16) -> Optional[float]:
+    """Sample pre-Magnification desktop Average Picture Level (0.0..1.0) in <1ms via GDI StretchBlt.
+
+    Because MagSetFullscreenColorEffect runs at DWM post-composition, sampling the
+    desktop DC measures un-attenuated application content luminance without feedback.
+    """
+    if not IS_WINDOWS:
+        return None
+    u32 = user32()
+    g32 = gdi32()
+    size = max(4, min(64, int(grid_size)))
+    hdc_screen = None
+    hdc_mem = None
+    hbm = None
+    old_obj = None
+    try:
+        hdc_screen = u32.GetDC(None)
+        if not hdc_screen:
+            return None
+        sw = u32.GetSystemMetrics(0)
+        sh = u32.GetSystemMetrics(1)
+        if sw <= 0 or sh <= 0:
+            return None
+
+        hdc_mem = g32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            return None
+
+        class _BMIH(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        bmi = _BMIH()
+        bmi.biSize = ctypes.sizeof(_BMIH)
+        bmi.biWidth = size
+        bmi.biHeight = -size
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+
+        p_bits = ctypes.c_void_p()
+        hbm = g32.CreateDIBSection(hdc_screen, ctypes.byref(bmi), 0, ctypes.byref(p_bits), None, 0)
+        if not hbm or not p_bits.value:
+            return None
+
+        g32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        g32.SelectObject.restype = wintypes.HGDIOBJ
+        g32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+        g32.SetStretchBltMode.restype = ctypes.c_int
+        g32.StretchBlt.argtypes = [
+            wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+        ]
+        g32.StretchBlt.restype = wintypes.BOOL
+
+        old_obj = g32.SelectObject(hdc_mem, hbm)
+        g32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
+        SRCCOPY = 0x00CC0020
+        if not g32.StretchBlt(hdc_mem, 0, 0, size, size, hdc_screen, 0, 0, sw, sh, SRCCOPY):
+            return None
+
+        n_pixels = size * size
+        buf = (ctypes.c_uint8 * (n_pixels * 4)).from_address(p_bits.value)
+        total_luma = 0.0
+        for idx in range(0, n_pixels * 4, 4):
+            b = buf[idx] / 255.0
+            g = buf[idx + 1] / 255.0
+            r = buf[idx + 2] / 255.0
+            total_luma += 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return round(total_luma / n_pixels, 4)
+    except Exception:
+        return None
+    finally:
+        if hdc_mem and old_obj:
+            try:
+                g32.SelectObject(hdc_mem, old_obj)
+            except Exception:
+                pass
+        if hbm:
+            try:
+                g32.DeleteObject(hbm)
+            except Exception:
+                pass
+        if hdc_mem:
+            try:
+                g32.DeleteDC(hdc_mem)
+            except Exception:
+                pass
+        if hdc_screen:
+            try:
+                u32.ReleaseDC(None, hdc_screen)
+            except Exception:
+                pass
+
+
 def find_tray_window() -> int:
     """Find the HWND of the resident PaperScreen tray hidden window. Returns 0 if not found."""
     if not IS_WINDOWS:
@@ -866,6 +1182,9 @@ __all__ = [
     "DISPLAY_DEVICEW",
     "DISPLAY_DEVICE",
     "MONITORINFOEXW",
+    "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO",
+    "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2",
+    "DISPLAYCONFIG_SDR_WHITE_LEVEL",
     "GAMMA_RAMP",
     "FE_FONTSMOOTHINGSTANDARD",
     "FE_FONTSMOOTHINGCLEARTYPE",
@@ -878,19 +1197,33 @@ __all__ = [
     "get_physical_monitors",
     "destroy_physical_monitors",
     "open_physical_monitors",
+    "VCP_BRIGHTNESS",
+    "VCP_CONTRAST",
+    "VCP_COLOR_PRESET",
+    "VCP_RED_GAIN",
+    "VCP_GREEN_GAIN",
+    "VCP_BLUE_GAIN",
     "ddc_get_raw_brightness",
     "ddc_get_brightness",
     "ddc_set_brightness",
+    "ddc_get_contrast",
+    "ddc_get_vcp",
+    "ddc_set_vcp",
     "get_font_smoothing_type",
     "set_font_smoothing_type",
     "set_gamma_ramp",
     "get_advanced_color_info",
+    "get_user_notification_state",
+    "is_windows_night_light_active",
+    "apply_win11_window_style",
+    "sample_screen_apl",
     "is_foreground_fullscreen",
     "get_foreground_process_name",
     "kernel32",
     "user32",
     "gdi32",
     "dxva2",
+    "dwmapi",
     "magnification",
     "shell32",
     "find_tray_window",

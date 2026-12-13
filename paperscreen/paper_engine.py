@@ -15,7 +15,7 @@ from __future__ import annotations
 import datetime
 import time
 
-from . import backlight, cleartype, color_matrix, config, signals, spawn, winlib
+from . import backlight, breaks, circadian, cleartype, color_matrix, config, signals, spawn, winlib
 
 MAX_DAEMON_WAIT = 10
 
@@ -32,13 +32,15 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
     report: dict = {"preset": preset, "matrix": None, "backlight": None, "smoothing": None, "status": "active"}
 
     if spawn.is_daemon_running():
-        # daemon alive: update journal and signal preset change
+        # daemon alive: update journal and wake daemon immediately
         signals.update(
             active=True,
             preset=preset,
             status="ready",
             applied_at=datetime.datetime.now().isoformat(timespec="seconds"),
         )
+        from . import tray
+        winlib.post_tray_command(tray.CMD_HEADER)
         report["matrix"] = f"daemon pid {old_pid} updated" if old_pid else "daemon updated"
     else:
         signals.update(
@@ -81,9 +83,16 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
                 return report
 
     if set_backlight:
-        level = cfg["backlight_night"] if config.is_night() else cfg["backlight_day"]
+        if preset == "auto" and cfg.get("circadian_continuous", True):
+            level = circadian.circadian_state(cfg=cfg)["target_backlight"]
+        else:
+            level = cfg["backlight_night"] if config.is_night() else cfg["backlight_day"]
         try:
-            report["backlight"] = backlight.set_brightness(level, rollback_on_failure=True)
+            report["backlight"] = backlight.set_brightness(
+                level,
+                rollback_on_failure=True,
+                offsets=cfg.get("monitor_offsets"),
+            )
         except winlib.PaperAPIError as exc:
             report["backlight"] = {"error": str(exc)}
 
@@ -125,6 +134,9 @@ def release(reason: str = "manual") -> dict:
     if cfg.get("restore_backlight_on_exit", True):
         try:
             report["backlight"] = backlight.restore()
+            vcp_rep = backlight.restore_rgb_gains()
+            if vcp_rep.get("restored") or vcp_rep.get("failed"):
+                report["vcp_rgb"] = vcp_rep
         except winlib.PaperAPIError as exc:
             report["backlight"] = {"error": str(exc)}
     else:
@@ -157,15 +169,36 @@ def status() -> dict:
             abs(current[r][c] - identity[r][c]) < 1e-6 for r in range(5) for c in range(5)
         )
     pid = journal.get("pid")
+    active_preset = journal.get("preset")
+    cfg = config.load()
+    ergonomics = None
+    if bool(journal.get("active")) and daemon_running and active_preset:
+        try:
+            from . import daemon
+            m = daemon.matrix_for(active_preset, config.is_night(), cfg=cfg)
+            ergonomics = color_matrix.analyze_matrix(m)
+            bri = journal.get("backlight_level") or cfg.get("backlight_day", 60)
+            ergonomics["ocular_medi"] = color_matrix.estimate_ocular_medi(
+                m,
+                backlight_pct=float(bri),
+                viewing_distance_cm=float(cfg.get("viewing_distance_cm", 60)),
+                screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
+            )
+        except Exception:
+            ergonomics = None
+
     return {
         "engine_active": bool(journal.get("active")) and daemon_running,
         "daemon_pid": pid if daemon_running else None,
         "daemon_alive": daemon_running,
         "matrix_is_identity": is_identity,
-        "preset": journal.get("preset"),
+        "preset": active_preset,
         "applied_at": journal.get("applied_at"),
         "backlight_level": journal.get("backlight_level"),
         "cleartype": cleartype.status(),
+        "ergonomics": ergonomics,
+        "circadian": circadian.circadian_state(cfg=cfg),
+        "break_stats": breaks.get_stats(),
     }
 
 

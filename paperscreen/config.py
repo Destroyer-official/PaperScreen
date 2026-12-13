@@ -13,6 +13,7 @@ CONFIG_NAME = "config.json"
 
 DEFAULTS = {
     "preset": "paper",            # paper | sepia | eink | eink_warm | warm_reading | amber_candle | nightpaper | inverted_paper | custom | auto | off
+    "color_science": "classic",   # classic | bradford (CIE 1931 Bradford Chromatic Adaptation)
     "kelvin": 4400,
     "desaturation": 0.65,
     "black_floor": 0.10,
@@ -28,12 +29,23 @@ DEFAULTS = {
     "breaks_enabled": True,
     "break_interval_minutes": 20,
     "break_duration_seconds": 20,
+    "break_blink_prompts": True,  # include TFOS-backed slow complete blink cues
     "smooth_transition_ms": 1000,   # matrix transition duration
     "hotkey_toggle": True,          # Ctrl+Alt+P toggles paper mode
     "night_dim_matrix": False,      # dim via matrix at night (PWM-safe)
     "auto_pause_fullscreen": False, # temporarily revert matrix when running fullscreen games/videos
     "excluded_apps": [],            # list of .exe names (e.g. ["photoshop.exe", "figma.exe"]) where paper mode pauses
+    "app_presets": {},              # optional per-app preset overrides (e.g. {"sumatrapdf.exe": "eink_warm"})
     "solar_circadian": False,       # calculate true astronomical sunrise/sunset
+    "circadian_continuous": True,   # smooth Smootherstep twilight interpolation in auto mode
+    "bedtime_hour": 23,             # habitual bedtime (24h); activates Brown et al. 3h <=10 mEDI lux window
+    "melanopic_guard": True,        # enforce <=10 mEDI lux target during pre-bedtime window in auto mode
+    "viewing_distance_cm": 60,      # eye-to-screen distance in cm (AAO 50-70 cm baseline)
+    "screen_diagonal_in": 24.0,     # monitor diagonal inches for ocular irradiance modeling
+    "hardware_rgb_gain": False,     # opt-in DDC/CI VCP 0x16/0x18/0x1A hardware monitor RGB gain warmth
+    "content_adaptive_dimming": False,  # opt-in GDI desktop APL glare guard for bright white pages
+    "ambient_auto_brightness": False,  # opt-in Windows ALS ambient lux brightness matching
+    "monitor_offsets": {},          # per-monitor brightness offsets -50..+50 keyed by "<Name> #<N>"
     "latitude": None,               # optional GPS latitude (e.g. 40.71)
     "longitude": None,              # optional GPS longitude (e.g. -74.00)
     "utc_offset_hours": None,       # optional UTC offset override in hours
@@ -115,6 +127,8 @@ def _validate(cfg: dict) -> dict:
     )
     p_str = str(out.get("preset", "paper"))
     out["preset"] = p_str if p_str in VALID_PRESETS else "paper"
+    cs_str = str(out.get("color_science", "classic")).strip().lower()
+    out["color_science"] = cs_str if cs_str in ("classic", "bradford") else "classic"
     out["kelvin"] = _safe_int(out.get("kelvin"), DEFAULTS["kelvin"], 1000, 15000)
     out["desaturation"] = _safe_float(out.get("desaturation"), DEFAULTS["desaturation"], 0.0, 1.0)
     out["black_floor"] = _safe_float(out.get("black_floor"), DEFAULTS["black_floor"], 0.0, 0.5)
@@ -130,6 +144,7 @@ def _validate(cfg: dict) -> dict:
     out["breaks_enabled"] = _safe_bool(out.get("breaks_enabled"), DEFAULTS["breaks_enabled"])
     out["break_interval_minutes"] = _safe_int(out.get("break_interval_minutes"), DEFAULTS["break_interval_minutes"], 1, 60)
     out["break_duration_seconds"] = _safe_int(out.get("break_duration_seconds"), DEFAULTS["break_duration_seconds"], 5, 120)
+    out["break_blink_prompts"] = _safe_bool(out.get("break_blink_prompts"), DEFAULTS["break_blink_prompts"])
     out["smooth_transition_ms"] = _safe_int(out.get("smooth_transition_ms"), DEFAULTS["smooth_transition_ms"], 0, 10000)
     out["hotkey_toggle"] = _safe_bool(out.get("hotkey_toggle"), DEFAULTS["hotkey_toggle"])
     out["night_dim_matrix"] = _safe_bool(out.get("night_dim_matrix"), DEFAULTS["night_dim_matrix"])
@@ -138,7 +153,32 @@ def _validate(cfg: dict) -> dict:
         out["excluded_apps"] = [str(a).lower().strip() for a in out["excluded_apps"] if str(a).strip()]
     else:
         out["excluded_apps"] = []
+    raw_ap = out.get("app_presets")
+    clean_ap = {}
+    if isinstance(raw_ap, dict):
+        for app_k, p_val in raw_ap.items():
+            ak = str(app_k).lower().strip()
+            pv = str(p_val).lower().strip()
+            if ak and pv in VALID_PRESETS:
+                clean_ap[ak] = pv
+    out["app_presets"] = clean_ap
     out["solar_circadian"] = _safe_bool(out.get("solar_circadian"), DEFAULTS["solar_circadian"])
+    out["circadian_continuous"] = _safe_bool(out.get("circadian_continuous"), DEFAULTS["circadian_continuous"])
+    out["bedtime_hour"] = _safe_int(out.get("bedtime_hour"), DEFAULTS["bedtime_hour"], 0, 23)
+    out["melanopic_guard"] = _safe_bool(out.get("melanopic_guard"), DEFAULTS["melanopic_guard"])
+    out["viewing_distance_cm"] = _safe_int(out.get("viewing_distance_cm"), DEFAULTS["viewing_distance_cm"], 30, 150)
+    out["screen_diagonal_in"] = _safe_float(out.get("screen_diagonal_in"), DEFAULTS["screen_diagonal_in"], 10.0, 65.0)
+    out["hardware_rgb_gain"] = _safe_bool(out.get("hardware_rgb_gain"), DEFAULTS["hardware_rgb_gain"])
+    out["content_adaptive_dimming"] = _safe_bool(out.get("content_adaptive_dimming"), DEFAULTS["content_adaptive_dimming"])
+    out["ambient_auto_brightness"] = _safe_bool(out.get("ambient_auto_brightness"), DEFAULTS["ambient_auto_brightness"])
+    raw_offsets = out.get("monitor_offsets")
+    clean_offsets = {}
+    if isinstance(raw_offsets, dict):
+        for mk, mv in raw_offsets.items():
+            mk_s = str(mk).strip()
+            if mk_s:
+                clean_offsets[mk_s] = _safe_int(mv, 0, -50, 50)
+    out["monitor_offsets"] = clean_offsets
     if out.get("latitude") is not None:
         try:
             out["latitude"] = min(90.0, max(-90.0, float(out["latitude"])))

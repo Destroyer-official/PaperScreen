@@ -1,4 +1,4 @@
-"""Pure-Python color matrix builder for the paper-screen effect.
+"""Pure-Python color matrix builder and colorimetry engine for PaperScreen.
 
 MAGCOLOREFFECT convention (verified against Microsoft's canonical invert
 sample, which places translation 1s in the LAST ROW):
@@ -9,6 +9,12 @@ i.e. input channels index ROWS, output channels index COLUMNS, and
 M[4][0..2] are per-channel constant offsets (translation). The identity
 matrix (and thus MS's grayscale example) is symmetric, which is why this
 is easy to get wrong; the invert sample (1 - x) disambiguates it.
+
+Colorimetry & Visual Ergonomics capabilities:
+- Classic Tanner Helland channel gains (default for golden preset calibration).
+- CIE 1931 Planckian & D-series Daylight locus + 3x3 Bradford Chromatic Adaptation.
+- APCA (W3C WCAG 3.0 0.0.98G-4g) perceptual lightness contrast (Lc) & halation audit.
+- CIE S 026:2018 sRGB Melanopic Daylight Efficacy Ratio (mDER) & stimulus reduction.
 """
 
 from __future__ import annotations
@@ -17,12 +23,45 @@ import math
 from typing import Dict, Sequence, Tuple
 
 Matrix = Tuple[Tuple[float, float, float, float, float], ...]
+Mat3 = Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]
 
 LUMA_WEIGHTS: Dict[str, Sequence[float]] = {
     # Paper-balanced luma weights (0.34 R, 0.36 G, 0.30 B)
     # Calibrated for reading comfort on emissive displays, avoiding the 71.5% green skew of standard Rec. 709.
     "paper": (0.34, 0.36, 0.30),
 }
+
+# Standard IEC 61966-2-1 sRGB <-> CIE XYZ (D65 2-deg) matrices
+_M_SRGB_TO_XYZ: Mat3 = (
+    (0.4124564, 0.3575761, 0.1804375),
+    (0.2126729, 0.7151522, 0.0721750),
+    (0.0193339, 0.1191920, 0.9503041),
+)
+_M_XYZ_TO_SRGB: Mat3 = (
+    (3.2404542, -1.5371385, -0.4985314),
+    (-0.9692660, 1.8760108, 0.0415560),
+    (0.0556434, -0.2040259, 1.0572252),
+)
+
+# Bradford cone response matrix and its inverse (Lam 1985 / ICC standard)
+_M_BRADFORD: Mat3 = (
+    (0.8951000, 0.2664000, -0.1614000),
+    (-0.7502000, 1.7135000, 0.0367000),
+    (0.0389000, -0.0685000, 1.0296000),
+)
+_M_BRADFORD_INV: Mat3 = (
+    (0.9869929, -0.1470543, 0.1599627),
+    (0.4323053, 0.5183603, 0.0492912),
+    (-0.0085287, 0.0400428, 0.9684867),
+)
+
+# D65 standard illuminant XYZ (Y = 1.0)
+_XYZ_D65: Tuple[float, float, float] = (0.95047, 1.00000, 1.08883)
+
+# CIE S 026 sRGB primary melanopic weights (normalized so white (1,1,1) at D65 has mDER = 1.0)
+# Based on melanopsin peak sensitivity (~480 nm) relative to BT.709/sRGB primaries.
+_MELANOPIC_SRGB_WEIGHTS: Tuple[float, float, float] = (0.0013, 0.3812, 0.6175)
+_PHOTOPIC_SRGB_WEIGHTS: Tuple[float, float, float] = (0.2126729, 0.7151522, 0.0721750)
 
 
 def identity() -> Matrix:
@@ -37,6 +76,153 @@ def identity() -> Matrix:
 
 def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
+
+
+def srgb_to_linear(c: float) -> float:
+    """Convert gamma-encoded sRGB channel (0..1) to linear light (IEC 61966-2-1)."""
+    c = _clamp(c, 0.0, 1.0)
+    if c <= 0.04045:
+        return c / 12.92
+    return ((c + 0.055) / 1.055) ** 2.4
+
+
+def linear_to_srgb(c: float) -> float:
+    """Convert linear light channel (0..1) to gamma-encoded sRGB (IEC 61966-2-1)."""
+    c = _clamp(c, 0.0, 1.0)
+    if c <= 0.0031308:
+        return c * 12.92
+    return 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def _mat3_mul(a: Mat3, b: Mat3) -> Mat3:
+    return tuple(
+        tuple(sum(a[r][k] * b[k][c] for k in range(3)) for c in range(3))
+        for r in range(3)
+    )  # type: ignore[return-value]
+
+
+def _mat3_vec(m: Mat3, v: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    return (
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    )
+
+
+def cct_to_xy(kelvin: float, use_daylight_locus: bool = True) -> Tuple[float, float]:
+    """Compute CIE 1931 (x, y) chromaticity coordinates for a CCT (1667 K..25000 K).
+
+    Uses the CIE D-series daylight locus for 4000 K..25000 K when `use_daylight_locus`
+    is True, and Kang et al. (2002) Planckian locus approximation for 1667 K..4000 K
+    (or all temperatures when `use_daylight_locus=False`).
+    """
+    t = _clamp(float(kelvin), 1667.0, 25000.0)
+    if use_daylight_locus and t >= 4000.0:
+        if t <= 7000.0:
+            xd = (
+                -4.6070e9 / (t ** 3)
+                + 2.9678e6 / (t ** 2)
+                + 0.09911e3 / t
+                + 0.244063
+            )
+        else:
+            xd = (
+                -2.0064e9 / (t ** 3)
+                + 1.9018e6 / (t ** 2)
+                + 0.24748e3 / t
+                + 0.237040
+            )
+        yd = -3.000 * (xd ** 2) + 2.870 * xd - 0.275
+        return (xd, yd)
+
+    # Kang et al. (2002) Planckian locus
+    if t <= 4000.0:
+        xc = (
+            -0.2661239e9 / (t ** 3)
+            - 0.2343589e6 / (t ** 2)
+            + 0.8776956e3 / t
+            + 0.179910
+        )
+    else:
+        xc = (
+            -3.0258469e9 / (t ** 3)
+            + 2.1070379e6 / (t ** 2)
+            + 0.2226347e3 / t
+            + 0.240390
+        )
+
+    if t <= 2222.0:
+        yc = -1.1063814 * (xc ** 3) - 1.34811020 * (xc ** 2) + 2.18555832 * xc - 0.20219683
+    elif t <= 4000.0:
+        yc = -0.9549476 * (xc ** 3) - 1.37418593 * (xc ** 2) + 2.09137015 * xc - 0.16748867
+    else:
+        yc = 3.0817580 * (xc ** 3) - 5.87338670 * (xc ** 2) + 3.75112997 * xc - 0.37001483
+    return (xc, yc)
+
+
+def xy_to_xyz(x: float, y: float, Y: float = 1.0) -> Tuple[float, float, float]:
+    """Convert CIE 1931 (x, y) chromaticity to XYZ tristimulus values."""
+    if y <= 1e-9:
+        return (0.0, 0.0, 0.0)
+    return ((x * Y) / y, Y, ((1.0 - x - y) * Y) / y)
+
+
+def bradford_cat_matrix(
+    src_xyz: Tuple[float, float, float],
+    dst_xyz: Tuple[float, float, float],
+) -> Mat3:
+    """Compute 3x3 Bradford Chromatic Adaptation Matrix in XYZ space."""
+    lms_src = _mat3_vec(_M_BRADFORD, src_xyz)
+    lms_dst = _mat3_vec(_M_BRADFORD, dst_xyz)
+    gains = (
+        lms_dst[0] / lms_src[0] if abs(lms_src[0]) > 1e-9 else 1.0,
+        lms_dst[1] / lms_src[1] if abs(lms_src[1]) > 1e-9 else 1.0,
+        lms_dst[2] / lms_src[2] if abs(lms_src[2]) > 1e-9 else 1.0,
+    )
+    diag: Mat3 = (
+        (gains[0], 0.0, 0.0),
+        (0.0, gains[1], 0.0),
+        (0.0, 0.0, gains[2]),
+    )
+    return _mat3_mul(_M_BRADFORD_INV, _mat3_mul(diag, _M_BRADFORD))
+
+
+def bradford_srgb_matrix(kelvin: float, gamma_encoded: bool = True) -> Mat3:
+    """Compute normalized 3x3 sRGB white-point adaptation matrix using Bradford CAT.
+
+    Adapts D65 sRGB colors toward the target CCT white point while preserving
+    perceptual hue relationships in cone response space. When `gamma_encoded` is True
+    (for MAGCOLOREFFECT operating directly on gamma-2.2 desktop pixels), rows are
+    calibrated via the IEC 61966-2-1 OETF so white (1,1,1) maps to the true
+    gamma-encoded target CCT rather than double-attenuating blue by ^2.2.
+    At 6500 K, returns exact identity.
+    """
+    if abs(kelvin - 6500.0) < 1.0:
+        return ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    x, y = cct_to_xy(kelvin, use_daylight_locus=(kelvin >= 4000.0))
+    dst_xyz = xy_to_xyz(x, y, Y=1.0)
+    cat_xyz = bradford_cat_matrix(_XYZ_D65, dst_xyz)
+    m_srgb = _mat3_mul(_M_XYZ_TO_SRGB, _mat3_mul(cat_xyz, _M_SRGB_TO_XYZ))
+
+    white_out = _mat3_vec(m_srgb, (1.0, 1.0, 1.0))
+    top = max(white_out[0], white_out[1], white_out[2], 1e-6)
+    white_norm = tuple(_clamp(w / top, 0.0, 1.0) for w in white_out)
+
+    if gamma_encoded:
+        target_white = tuple(linear_to_srgb(w) for w in white_norm)
+        t_top = max(target_white[0], target_white[1], target_white[2], 1e-6)
+        target_white = tuple(w / t_top for w in target_white)
+        scales = tuple(
+            (target_white[r] / white_out[r]) if abs(white_out[r]) > 1e-6 else 1.0
+            for r in range(3)
+        )
+    else:
+        scales = (1.0 / top, 1.0 / top, 1.0 / top)
+
+    return tuple(
+        tuple(m_srgb[r][c] * scales[r] for c in range(3))
+        for r in range(3)
+    )  # type: ignore[return-value]
 
 
 def kelvin_to_rgb(kelvin: float) -> Tuple[float, float, float]:
@@ -84,6 +270,7 @@ def paper_matrix(
     white_ceiling: float = 0.92,
     contrast: float = 1.0,
     luminance: float = 1.0,
+    color_science: str = "classic",
 ) -> Matrix:
     """Build the 5x5 paper-effect matrix in MAGCOLOREFFECT orientation.
 
@@ -93,11 +280,24 @@ def paper_matrix(
       y   = k·x + (1-k)·0.5                    # contrast pivot at mid-gray
       out = g_c·Lm·(floor + (ceiling-floor)·y) # tone map to paper range
 
-    `luminance` (0.2..1.0) scales the whole output range. This is the
+    When `color_science="bradford"`, replaces simple diagonal RGB scaling with
+    a full 3x3 CIE 1931 Bradford Chromatic Adaptation Transform from D65 to
+    the target CCT along the CIE Daylight / Kang Planckian locus.
+
+    `luminance` (0.05..1.0) scales the whole output range. This is the
     PWM-aware dimming path: reducing pixel luminance via the matrix keeps
-    the panel's backlight duty cycle (and thus PWM flicker depth) unchanged
-    on monitors that dim by PWM — unlike overlay-style dimmers.
+    the panel's backlight duty cycle unchanged on monitors that dim by PWM.
     """
+    if color_science == "bradford":
+        return bradford_paper_matrix(
+            kelvin=kelvin,
+            desaturation=desaturation,
+            black_floor=black_floor,
+            white_ceiling=white_ceiling,
+            contrast=contrast,
+            luminance=luminance,
+        )
+
     d = _clamp(desaturation, 0.0, 1.0)
     s = 1.0 - d
     k = _clamp(contrast, 0.2, 2.0)
@@ -108,9 +308,6 @@ def paper_matrix(
     lm = _clamp(luminance, 0.05, 1.0)
 
     span = ceiling - floor
-
-    # tone-map scale applied to y, per channel
-    tm_c = gains  # (gr, gg, gb)
 
     # M[in][out]; rows 0..2 are r,g,b inputs; cols 0..2 are r,g,b outputs.
     m = [[0.0] * 5 for _ in range(5)]
@@ -127,6 +324,58 @@ def paper_matrix(
     m[3][3] = 1.0
     m[4][4] = 1.0
 
+    return tuple(tuple(row) for row in m)
+
+
+def bradford_paper_matrix(
+    kelvin: float = 4400.0,
+    desaturation: float = 0.65,
+    black_floor: float = 0.10,
+    white_ceiling: float = 0.90,
+    contrast: float = 1.04,
+    luminance: float = 1.0,
+) -> Matrix:
+    """Build a 5x5 paper-effect matrix using CIE 1931 Bradford Chromatic Adaptation.
+
+    Composes the paper desaturation + contrast + floor/ceiling tone-mapping
+    3x3 linear stage with the 3x3 Bradford sRGB cone-adaptation matrix (D65 -> CCT).
+    Unlike naive diagonal channel gains, Bradford adaptation preserves perceptual
+    hue relationships across the color wheel.
+    """
+    d = _clamp(desaturation, 0.0, 1.0)
+    s = 1.0 - d
+    k = _clamp(contrast, 0.2, 2.0)
+    wr, wg, wb = LUMA_WEIGHTS["paper"]
+    floor = _clamp(black_floor, 0.0, 0.5)
+    ceiling = _clamp(white_ceiling, floor + 0.01, 1.0)
+    lm = _clamp(luminance, 0.05, 1.0)
+    span = ceiling - floor
+
+    # Column-vector 3x3 stage A and offset b before chromatic adaptation
+    luma_w = (wr, wg, wb)
+    a_col = [
+        [lm * span * k * ((s if r == c else 0.0) + d * luma_w[c]) for c in range(3)]
+        for r in range(3)
+    ]
+    b_val = lm * (floor + span * (1.0 - k) / 2.0)
+    b_vec = (b_val, b_val, b_val)
+
+    m_cat = bradford_srgb_matrix(kelvin)
+
+    # Compose: out_col = M_cat @ (A_col @ in_col + b_vec)
+    # In MAGCOLOREFFECT row-vector form: M_mag[in_c][out_c] = (M_cat @ A_col)[out_c][in_c]
+    m_comb = _mat3_mul(m_cat, tuple(tuple(row) for row in a_col))  # type: ignore[arg-type]
+    b_comb = _mat3_vec(m_cat, b_vec)
+
+    m = [[0.0] * 5 for _ in range(5)]
+    for in_c in range(3):
+        for out_c in range(3):
+            m[in_c][out_c] = m_comb[out_c][in_c]
+    for out_c in range(3):
+        m[4][out_c] = b_comb[out_c]
+
+    m[3][3] = 1.0
+    m[4][4] = 1.0
     return tuple(tuple(row) for row in m)
 
 
@@ -176,6 +425,7 @@ def inverted_paper_matrix(
     desaturation: float = 0.20,
     black_floor: float = 0.10,
     white_ceiling: float = 0.90,
+    luminance: float = 1.0,
 ) -> Matrix:
     """Dark-mode paper matrix with chromatic polarity inversion.
 
@@ -192,6 +442,7 @@ def inverted_paper_matrix(
     floor = _clamp(black_floor, 0.0, 0.5)
     ceiling = _clamp(white_ceiling, floor + 0.01, 1.0)
     gains = tint_gains(kelvin)
+    lm = _clamp(luminance, 0.05, 1.0)
     span = ceiling - floor
 
     c_diag = 0.3333333
@@ -204,14 +455,243 @@ def inverted_paper_matrix(
             smart_w = c_diag if in_c == out_c else c_off
             mono_w = -luma_w[in_c]
             w_eff = (1.0 - d) * smart_w + d * mono_w
-            m[in_c][out_c] = gains[out_c] * span * w_eff
+            m[in_c][out_c] = gains[out_c] * lm * span * w_eff
 
     for out_c in range(3):
-        m[4][out_c] = gains[out_c] * ceiling
+        m[4][out_c] = gains[out_c] * lm * ceiling
 
     m[3][3] = 1.0
     m[4][4] = 1.0
     return tuple(tuple(row) for row in m)
+
+
+# ---------------------------------------------------------------------------
+# Visual Ergonomics & Circadian Metrics (APCA WCAG 3.0 + CIE S 026 Melanopic)
+# ---------------------------------------------------------------------------
+
+def srgb_to_apca_y(rgb: Tuple[float, float, float]) -> float:
+    """Convert normalized sRGB (0..1) to APCA 0.0.98G-4g perceived luminance Y."""
+    r = _clamp(rgb[0], 0.0, 1.0) ** 2.4
+    g = _clamp(rgb[1], 0.0, 1.0) ** 2.4
+    b = _clamp(rgb[2], 0.0, 1.0) ** 2.4
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    if y < 0.022:
+        y += (0.022 - y) ** 1.414
+    return y
+
+
+def apca_contrast(
+    text_rgb: Tuple[float, float, float],
+    bg_rgb: Tuple[float, float, float],
+) -> float:
+    """Calculate APCA 0.0.98G-4g perceptual Lightness Contrast (Lc in -108..+106).
+
+    Inputs are normalized RGB tuples in [0.0, 1.0].
+    Positive Lc indicates dark text on a light background; negative Lc indicates
+    light text on a dark background. Ergonomic reading comfort for body text
+    typically sits in |Lc| 65..95 (avoiding extreme >100 glare/halation).
+    """
+    y_txt = srgb_to_apca_y(text_rgb)
+    y_bg = srgb_to_apca_y(bg_rgb)
+    if abs(y_bg - y_txt) < 0.0005:
+        return 0.0
+
+    if y_bg > y_txt:
+        sapc = (y_bg ** 0.56 - y_txt ** 0.57) * 1.14
+        if sapc < 0.1:
+            return 0.0
+        sapc -= 0.027
+    else:
+        sapc = (y_bg ** 0.65 - y_txt ** 0.62) * 1.14
+        if abs(sapc) < 0.1:
+            return 0.0
+        sapc += 0.027
+    return sapc * 100.0
+
+
+def wcag2_contrast_ratio(
+    rgb_a: Tuple[float, float, float],
+    rgb_b: Tuple[float, float, float],
+) -> float:
+    """Compute standard WCAG 2.x relative luminance contrast ratio (1.0..21.0)."""
+    def _rel_y(rgb: Tuple[float, float, float]) -> float:
+        rl, gl, bl = (srgb_to_linear(c) for c in rgb)
+        return _PHOTOPIC_SRGB_WEIGHTS[0] * rl + _PHOTOPIC_SRGB_WEIGHTS[1] * gl + _PHOTOPIC_SRGB_WEIGHTS[2] * bl
+
+    y1 = _rel_y(rgb_a)
+    y2 = _rel_y(rgb_b)
+    hi, lo = max(y1, y2), min(y1, y2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def melanopic_der(rgb: Tuple[float, float, float]) -> float:
+    """Estimate CIE S 026 Melanopic Daylight Efficacy Ratio (mDER) of an sRGB white.
+
+    Uses linearized IEC 61966-2-1 sRGB channels and BT.709-calibrated melanopsin
+    spectral weighting (D65 white (1,1,1) => mDER = 1.000).
+    """
+    rl, gl, bl = (srgb_to_linear(c) for c in rgb)
+    photopic = (
+        _PHOTOPIC_SRGB_WEIGHTS[0] * rl
+        + _PHOTOPIC_SRGB_WEIGHTS[1] * gl
+        + _PHOTOPIC_SRGB_WEIGHTS[2] * bl
+    )
+    if photopic <= 1e-9:
+        return 0.0
+    mel = (
+        _MELANOPIC_SRGB_WEIGHTS[0] * rl
+        + _MELANOPIC_SRGB_WEIGHTS[1] * gl
+        + _MELANOPIC_SRGB_WEIGHTS[2] * bl
+    )
+    return mel / photopic
+
+
+def melanopic_stimulus(rgb: Tuple[float, float, float]) -> float:
+    """Absolute normalized melanopic stimulus (D65 full white (1,1,1) = 1.0)."""
+    rl, gl, bl = (srgb_to_linear(c) for c in rgb)
+    return (
+        _MELANOPIC_SRGB_WEIGHTS[0] * rl
+        + _MELANOPIC_SRGB_WEIGHTS[1] * gl
+        + _MELANOPIC_SRGB_WEIGHTS[2] * bl
+    )
+
+
+def estimate_ocular_medi(
+    matrix: Matrix,
+    backlight_pct: float = 60.0,
+    viewing_distance_cm: float = 60.0,
+    screen_diagonal_in: float = 24.0,
+    peak_nits: float = 250.0,
+    content_apl: float = 0.75,
+) -> dict:
+    """Estimate eye-level Melanopic EDI (lux) using display photometry & solid-angle geometry.
+
+    Based on CIE S 026:2018 and Brown et al. (PLOS Biology 2022) / ISO/CIE 8995-1:2025:
+      E_v,eye = (L_eff * A_screen) / d^2
+      mEDI    = E_v,eye * mDER
+
+    Returns estimated ocular mEDI lux and compliance against the 10 lux pre-bedtime ceiling.
+    """
+    diag_m = max(0.25, float(screen_diagonal_in)) * 0.0254
+    # 16:9 aspect area = (16*9 / 337) * diag^2
+    area_m2 = (144.0 / 337.0) * (diag_m ** 2)
+    dist_m = max(0.25, float(viewing_distance_cm) / 100.0)
+    bri_factor = max(0.08, min(1.0, float(backlight_pct) / 100.0))
+
+    out_white = apply_matrix(matrix, (1.0, 1.0, 1.0))
+    out_black = apply_matrix(matrix, (0.0, 0.0, 0.0))
+    surface_rgb = out_white if sum(out_white) >= sum(out_black) else out_black
+
+    rl, gl, bl = (srgb_to_linear(c) for c in surface_rgb)
+    rel_photopic = (
+        _PHOTOPIC_SRGB_WEIGHTS[0] * rl
+        + _PHOTOPIC_SRGB_WEIGHTS[1] * gl
+        + _PHOTOPIC_SRGB_WEIGHTS[2] * bl
+    )
+    mder = melanopic_der(surface_rgb)
+    apl = max(0.05, min(1.0, float(content_apl)))
+    eff_nits = max(0.0, float(peak_nits)) * bri_factor * rel_photopic * apl
+
+    eye_photopic_lux = (eff_nits * area_m2) / (dist_m ** 2)
+    ocular_medi_lux = eye_photopic_lux * mder
+
+    return {
+        "effective_nits": round(eff_nits, 1),
+        "eye_photopic_lux": round(eye_photopic_lux, 2),
+        "ocular_medi_lux": round(ocular_medi_lux, 2),
+        "brown_evening_compliant": ocular_medi_lux <= 10.0,
+        "brown_sleep_compliant": ocular_medi_lux <= 1.0,
+    }
+
+
+def _rgb_hex(rgb: Tuple[float, float, float]) -> str:
+    return "#%02X%02X%02X" % tuple(max(0, min(255, round(c * 255))) for c in rgb)
+
+
+def analyze_matrix(matrix: Matrix) -> dict:
+    """Evaluate perceptual ergonomics, APCA contrast, halation, and melanopic metrics."""
+    out_black = apply_matrix(matrix, (0.0, 0.0, 0.0))
+    out_white = apply_matrix(matrix, (1.0, 1.0, 1.0))
+    out_gray = apply_matrix(matrix, (0.5, 0.5, 0.5))
+
+    # APCA treats arg0 as text, arg1 as background: black input = text in light mode,
+    # white input = background in light mode. In dark mode, APCA polarity flips naturally!
+    lc = apca_contrast(out_black, out_white)
+    abs_lc = abs(lc)
+    wcag = wcag2_contrast_ratio(out_black, out_white)
+
+    # Melanopic impact is governed primarily by the bright background surface
+    bg_rgb = out_white if sum(out_white) >= sum(out_black) else out_black
+    mder = melanopic_der(bg_rgb)
+    mel_stim = melanopic_stimulus(bg_rgb)
+    mel_reduction_pct = max(0.0, min(100.0, (1.0 - mel_stim) * 100.0))
+
+    if abs_lc < 45.0:
+        comfort_grade = "low_contrast"
+    elif abs_lc > 98.0:
+        comfort_grade = "halation_risk"
+    elif 65.0 <= abs_lc <= 95.0:
+        comfort_grade = "optimal_reading"
+    else:
+        comfort_grade = "comfortable"
+
+    return {
+        "black_rgb": tuple(round(c, 4) for c in out_black),
+        "white_rgb": tuple(round(c, 4) for c in out_white),
+        "gray_rgb": tuple(round(c, 4) for c in out_gray),
+        "black_hex": _rgb_hex(out_black),
+        "white_hex": _rgb_hex(out_white),
+        "apca_lc": round(lc, 1),
+        "wcag2_ratio": round(wcag, 2),
+        "melanopic_der": round(mder, 3),
+        "melanopic_stimulus_pct": round(mel_stim * 100.0, 1),
+        "melanopic_reduction_pct": round(mel_reduction_pct, 1),
+        "achromatic": is_achromatic(matrix),
+        "comfort_grade": comfort_grade,
+    }
+
+
+def adaptive_paper_matrix(
+    night_blend: float,
+    day_params: dict | None = None,
+    night_params: dict | None = None,
+    color_science: str = "classic",
+    night_dim_matrix: bool = False,
+    melatonin_blend: float = 0.0,
+) -> Matrix:
+    """Compute smoothly blended circadian matrix for twilight blend `night_blend` in [0, 1]
+    and optional Brown et al. pre-bedtime `melatonin_blend` in [0, 1]."""
+    t = _clamp(night_blend, 0.0, 1.0)
+    m_t = _clamp(melatonin_blend, 0.0, 1.0)
+    dp = dict(day_params or PRESET_VALUES["paper"])
+    np_ = dict(night_params or PRESET_VALUES["nightpaper"])
+
+    kelvin = dp.get("kelvin", 4400) + (np_.get("kelvin", 3200) - dp.get("kelvin", 4400)) * t
+    desat = dp.get("desaturation", 0.65) + (np_.get("desaturation", 0.60) - dp.get("desaturation", 0.65)) * t
+    floor = dp.get("black_floor", 0.10) + (np_.get("black_floor", 0.07) - dp.get("black_floor", 0.10)) * t
+    ceiling = dp.get("white_ceiling", 0.90) + (np_.get("white_ceiling", 0.72) - dp.get("white_ceiling", 0.90)) * t
+    contrast = dp.get("contrast", 1.04) + (np_.get("contrast", 1.05) - dp.get("contrast", 1.04)) * t
+
+    day_lum = dp.get("luminance", 1.0)
+    night_lum = np_.get("luminance", 0.85 if night_dim_matrix else 0.85)
+    luminance = day_lum + (night_lum - day_lum) * t
+
+    if m_t > 0.0:
+        # Smoothly blend toward 2200 K amber_candle + gentle dimming for <=10 mEDI lux protection
+        kelvin = kelvin + (2200.0 - kelvin) * m_t
+        desat = desat + (0.75 - desat) * m_t
+        ceiling = ceiling + (0.72 - ceiling) * m_t
+        luminance = luminance + (0.78 - luminance) * m_t
+
+    return paper_matrix(
+        kelvin=kelvin,
+        desaturation=desat,
+        black_floor=floor,
+        white_ceiling=ceiling,
+        contrast=contrast,
+        luminance=luminance,
+        color_science=color_science,
+    )
 
 
 PRESET_VALUES: Dict[str, dict] = {
@@ -239,30 +719,19 @@ PRESETS = (
 )
 
 
-def preset(name: str):
+def preset(name: str, color_science: str = "classic"):
     """Named presets."""
     name = name.lower()
     if name in ("off", "identity", "none"):
         return identity()
-    if name == "paper":
-        return paper_matrix(**PRESET_VALUES["paper"])
-    if name == "sepia":
-        return paper_matrix(**PRESET_VALUES["sepia"])
-    if name == "eink":
-        return paper_matrix(**PRESET_VALUES["eink"])
-    if name == "warm_reading":
-        return paper_matrix(**PRESET_VALUES["warm_reading"])
-    if name == "eink_warm":
-        return paper_matrix(**PRESET_VALUES["eink_warm"])
-    if name == "amber_candle":
-        return paper_matrix(**PRESET_VALUES["amber_candle"])
-    if name == "nightpaper":
-        return paper_matrix(**PRESET_VALUES["nightpaper"])
+    if name in ("paper", "sepia", "eink", "warm_reading", "eink_warm", "amber_candle", "nightpaper"):
+        return paper_matrix(**PRESET_VALUES[name], color_science=color_science)
     if name == "inverted_paper":
         return inverted_paper_matrix(**PRESET_VALUES["inverted_paper"])
     if name == "custom":
         from . import config
         cfg = config.load()
+        sci = cfg.get("color_science", color_science)
         if cfg.get("invert_luminance", False) or cfg.get("preset") == "inverted_paper":
             return inverted_paper_matrix(
                 kelvin=cfg.get("kelvin", 4400),
@@ -276,6 +745,7 @@ def preset(name: str):
             black_floor=cfg.get("black_floor", 0.10),
             white_ceiling=cfg.get("white_ceiling", 0.90),
             contrast=cfg.get("contrast", 1.04),
+            color_science=sci,
         )
     raise ValueError(f"unknown preset: {name!r}")
 
@@ -284,14 +754,30 @@ __all__ = [
     "identity",
     "tint_gains",
     "kelvin_to_rgb",
+    "srgb_to_linear",
+    "linear_to_srgb",
+    "cct_to_xy",
+    "xy_to_xyz",
+    "bradford_cat_matrix",
+    "bradford_srgb_matrix",
+    "bradford_paper_matrix",
+    "adaptive_paper_matrix",
     "lerp_matrix",
     "ease",
     "apply_matrix",
     "is_achromatic",
+    "srgb_to_apca_y",
+    "apca_contrast",
+    "wcag2_contrast_ratio",
+    "melanopic_der",
+    "melanopic_stimulus",
+    "estimate_ocular_medi",
+    "analyze_matrix",
     "paper_matrix",
     "inverted_paper_matrix",
     "preset",
     "PRESET_VALUES",
+    "PRESETS",
     "LUMA_WEIGHTS",
 ]
 

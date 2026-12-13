@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+- **CIE 1931 Colorimetry, Bradford CAT, APCA (WCAG 3.0), & CIE S 026 Metrics** (`color_matrix.py`): Added Planckian/Daylight locus `cct_to_xy`, gamma-calibrated 3x3 Bradford Chromatic Adaptation (`color_science="bradford"`), APCA `0.0.98G-4g` contrast & halation grading, and CIE S 026 sRGB `melanopic_der` telemetry.
+- **Brown et al. (2022) Ocular Melanopic EDI Guard** (`color_matrix.py`, `circadian.py`, `config.py`): Added solid-angle eye-level mEDI lux estimation (`estimate_ocular_medi`) and `melanopic_guard` (`<= 10 mEDI lux` during the 3-hour pre-bedtime window).
+- **Continuous Solar-Elevation Twilight Engine** (`circadian.py`): Added NOAA solar elevation calculation and $C^2$-continuous Smootherstep twilight ramps (`circadian_continuous`).
+- **Windows 11 24H2 CCD Advanced Color & Ambient Light Sensor** (`winlib.py`, `ambient.py`): Added `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` (`SDR` / `WCG/ACM` / `HDR`) and `SDR_WHITE_LEVEL` nits diagnostics, Windows Night Light conflict detection, and WinRT `LightSensor` lux matching (`paperscreen ambient`).
+- **Windows 11 GPU `MHC2` ICC Profile Engine** (`mhc2.py`, `paperscreen profile`): Added pure-Python ICC v4.3 + `MHC2` (`3x4` XYZ matrix + `sf32` 1D LUTs) generator and Windows 11 WCS display association.
+- **Hardware DDC/CI VCP RGB Gain & Content-Adaptive Glare Guard** (`winlib.py`, `backlight.py`, `daemon.py`): Added `0x12` contrast & `0x16`/`0x18`/`0x1A` RGB gain inspection (`monitors --vcp`), transactional hardware warmth (`hardware_rgb_gain`), and `<1 ms` pre-composition GDI desktop APL metering (`content_adaptive_dimming`).
+- **Integrated Presentation-Aware 20-20-20 + Blink Scheduler & Per-App Profiles** (`breaks.py`, `daemon.py`, `toasts.py`, `tray.py`): Wired `BreakScheduler` directly into `Daemon` with fullscreen/presentation deferral, TFOS slow-blink/visuomotor cues, daily adherence stats, async toast dispatch, High-DPI tray icons, and `app_presets` per-application overrides.
+- **Parchment Studio 4-Tab GUI Overhaul** (`settings_gui.py`): Redesigned the settings experience with clickable visual preset swatch cards, live simulated reading & syntax preview card, APCA/mDER/ocular mEDI card, interactive 24-hour circadian curve canvas, live 20-20-20 break action bar, and a dedicated **Hardware & Doctor** tab for on-demand VCP/monitor scans, per-monitor brightness offsets (`-50..+50`), Windows 11 GPU MHC2 ICC install/export/reset, and live diagnostics/repair.
+- **Per-Monitor Brightness Offsets** (`config.py`, `backlight.py`, `daemon.py`, `paper_engine.py`): Added `monitor_offsets` schema and offset-aware DDC/CI + WMI brightness application across heterogeneous multi-monitor setups.
+
+### Fixed
+- **Autostart Duplicate Break Process** (`autostart_helper.py`): Avoided launching a redundant standalone break timer when the daemon is active.
+- **Daemon APL Scaling & Detached Settings** (`daemon.py`): Fixed operator precedence in `matrix_for()` so `apl_scale` applies uniformly across presets, synced `hardware_rgb_gain` across preset changes, and detached `CMD_SETTINGS` into its own GUI process.
+
+---
+
 ## [1.0.4] - 2026-10-21
 
 ### Fixed

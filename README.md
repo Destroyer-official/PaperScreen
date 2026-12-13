@@ -1,60 +1,61 @@
 # PaperScreen
 
-A lightweight, zero-dependency display comfort and paper-reading engine for Windows.
+A zero-dependency Windows display comfort, circadian metrology, and paper-reading engine.
 
 [![CI](https://github.com/Destroyer-official/PaperScreen/actions/workflows/ci.yml/badge.svg)](https://github.com/Destroyer-official/PaperScreen/actions)
 [![Release](https://img.shields.io/github/v/release/Destroyer-official/PaperScreen?include_prereleases&color=blue)](https://github.com/Destroyer-official/PaperScreen/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.11+](https://img.shields.io/badge/python-3.11+-brightgreen.svg)](https://www.python.org/)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20runtime%20pkgs-success.svg)](#zero-dependencies)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20runtime%20pkgs-success.svg)](#installation)
 
 ---
 
 ## Overview
 
-Emissive computer displays present high luminance contrast and saturated primaries that can lead to ocular dryness, reduced blink rates, and fatigue during extended reading and coding sessions.
+Emissive displays drive high peak luminance, specular white backgrounds, and saturated primaries that trigger glare halation, reduced blink rates, ocular surface dryness, and evening circadian suppression during long reading or coding sessions.
 
-**PaperScreen** adjusts your Windows desktop appearance through four integrated mechanisms:
+**PaperScreen** transforms Windows desktops at the OS composition, hardware monitor, and typography layers with **zero third-party runtime dependencies**:
 
-1. **OS-Wide 5x5 Color Matrix Engine**: Tone-maps the entire virtual desktop using the Windows Magnification API (`MagSetFullscreenColorEffect`), lifting black to soft charcoal (`#15120F`), compressing peak white to warm parchment (`#EAC5A8`), and desaturating primaries.
-2. **Dual-Channel Hardware Backlight Control**: Directly adjusts monitor backlight levels (0–100) via VESA DDC/CI over HDMI/DisplayPort and WMI for internal laptop panels. Includes no-op skipping to prevent monitor EEPROM wear.
-3. **Session-Bound Grayscale Font Smoothing**: Temporarily switches ClearType subpixel rendering to standard grayscale via `SystemParametersInfoW` to eliminate colored fringing on tinted text, broadcasting `WM_SETTINGCHANGE` without altering permanent registry defaults.
-4. **20-20-20 Eye Break Reminders**: An idle-aware background timer that prompts you every 20 minutes to look at an object 20 feet (~6 meters) away for 20 seconds.
+1. **OS-Wide 5x5 Color Matrix Engine (`MagSetFullscreenColorEffect`)**: Maps harsh pure black (`#000000`) to soft charcoal (`#15120F`), compresses peak white (`#FFFFFF`) to warm parchment (`#EAC5A8`), desaturates jarring primaries, and supports calibrated **CIE 1931 Bradford Chromatic Adaptation** (`color_science = "bradford"`).
+2. **Real-Time Perceptual & Circadian Metrology**: Computes **W3C APCA (WCAG 3.0)** readability polarity/contrast ($L_c$) + halation warnings, **CIE S 026:2018** sRGB Melanopic Daylight Efficacy Ratio (**mDER**), and eye-level **Melanopic EDI (lux)** estimation following **Brown et al. (2022) / ISO/CIE 8995-1:2025**.
+3. **Dual-Channel Hardware Backlight, VCP RGB Gain & Ambient Matching**: Controls external monitor luminance (`0–100%`) and optional hardware RGB gains (`VCP 0x16`/`0x18`/`0x1A`) over **VESA DDC/CI**, internal laptop panels via **WMI**, per-monitor brightness offsets (`monitor_offsets`), and optional **Windows Ambient Light Sensor (ALS)** matching (`ambient_auto_brightness`).
+4. **Windows 11 GPU `MHC2` ICC v4.3 Profile Engine**: Pure-Python ICC v4.3 + Microsoft `MHC2` (`3x4` XYZ matrix + `sf32` 1D LUTs) writer and Windows Color System (`mscms.dll`) association for 10-bit/HDR-ready per-display calibration (`paperscreen profile`).
+5. **Session-Bound Grayscale Typography & Presentation-Aware 20-20-20 + Blink Breaks**: Switches ClearType subpixel rendering to clean grayscale (`SPIF_SENDCHANGE`, never altering permanent registry defaults) and runs an idle-aware, fullscreen-deferring break scheduler inside the resident daemon with daily adherence stats and TFOS slow-blink cues.
 
-> **Ergonomic & Scientific Context**: Peer-reviewed reviews (such as the 2023 Cochrane Systematic Review on blue-filtering spectacle lenses) confirm that blue filtration alone does not prevent digital eye strain. Clinical evidence (TFOS DEWS II, TFOS Lifestyle Report 2023) indicates that eye discomfort stems primarily from reduced blink frequency, ocular surface dryness, and luminance mismatches with ambient surroundings. PaperScreen addresses these factors through **ambient luminance matching, structured 20-20-20 micro-breaks, and glare attenuation**. Warm color transforms serve as software approximations for **circadian melatonin hygiene** (CIE S 026:2018).
+> **Evidence-Based Ergonomics**: Peer-reviewed clinical syntheses (including the 2023 Cochrane Systematic Review and TFOS Lifestyle Report 2023) demonstrate that digital eye strain arises primarily from tear-film evaporation/incomplete blinking, accommodation fatigue, and display-to-surround luminance mismatch — not optical blue wavelength toxicity alone. PaperScreen pairs **ambient/glare attenuation and structured blink + 20-20-20 micro-breaks** with **CIE S 026 / Brown 2022 evening melanopic hygiene**.
 
 ---
 
 ## Color Presets
 
-*Visual ergonomics literature generally favors positive polarity (dark text on a light background) for rapid reading and visual acuity. `inverted_paper` provides an alternative dark mode designed to invert background luminance while preserving syntax highlighting.*
+Positive polarity (dark ink on warm parchment) maximizes reading speed and visual acuity for daylight and office lighting; `inverted_paper` swaps background polarity while retaining relative syntax hue discrimination.
 
 | Preset | Target CCT | Desaturation | Black Floor | White Ceiling | Best For |
 |---|---|---|---|---|---|
-| `paper` *(default)* | ~4400 K | 65% | 0.10 | 0.90 | Daylight reading, technical writing, and general coding |
-| `sepia` | ~3600 K | 70% | 0.12 | 0.86 | Warm document study and late afternoon work |
-| `warm_reading` | ~3000 K | 55% | 0.12 | 0.84 | Extended PDF reading in dim ambient lighting |
-| `eink` | 6500 K | 100% | 0.08 | 0.92 | Achromatic monochrome grayscale ($R = G = B$) |
-| `eink_warm` | ~4000 K | 100% | 0.08 | 0.90 | Warm monochrome paperwhite simulation |
-| `amber_candle` | ~2200 K | 75% | 0.08 | 0.82 | Deep evening amber with strong digital blue attenuation (~75–90%) |
-| `nightpaper` | ~3200 K | 60% | 0.07 | 0.72 | Late-night work with software-level matrix dimming |
-| `inverted_paper` | ~4400 K | 20% | 0.10 | 0.90 | Dark paper mode preserving relative chromatic syntax contrast |
-| `custom` | Configurable | Configurable | Configurable | Configurable | Tuned via the visual calibration GUI (`--gui`) |
-| `auto` | Dynamic | Dynamic | Dynamic | Dynamic | Automated day/night switching (clock-based or NOAA solar) |
+| `paper` *(default)* | ~4400 K | 65% | 0.10 | 0.90 | Daylight technical reading, docs, and coding (`#15120F` on `#EAC5A8`) |
+| `sepia` | ~3600 K | 70% | 0.12 | 0.86 | Afternoon study and long-form prose |
+| `warm_reading` | ~3000 K | 55% | 0.12 | 0.84 | Dim indoor reading with richer syntax warmth |
+| `eink` | 6500 K | 100% | 0.08 | 0.92 | Strictly achromatic monochrome grayscale ($R = G = B$) |
+| `eink_warm` | ~4000 K | 100% | 0.08 | 0.90 | Warm e-reader matte paperwhite simulation |
+| `amber_candle` | ~2200 K | 75% | 0.08 | 0.82 | Pre-bedtime amber protection with ~85–90% melanopic cut |
+| `nightpaper` | ~3200 K | 60% | 0.07 | 0.72 | Late-night work with 0.85 software luminance scaling |
+| `inverted_paper` | ~4400 K | 20% | 0.10 | 0.90 | Dark paper background preserving chromatic syntax tags |
+| `custom` | Configurable | Configurable | Configurable | Configurable | Real-time tuning in Parchment Studio GUI |
+| `auto` | Dynamic | Dynamic | Dynamic | Dynamic | $C^2$-continuous twilight transition + optional Brown `<=10 mEDI lx` guard |
 
 ---
 
 ## Installation
 
-### Option A: Standalone Executable (Recommended, No Python Required)
+### Option A: Standalone Windows Executable (No Python Required)
 1. Download `PaperScreen.exe` from the [Latest Release](https://github.com/Destroyer-official/PaperScreen/releases).
 2. Run directly from PowerShell or Command Prompt:
    ```powershell
    .\PaperScreen.exe on
    ```
 
-### Option B: Install via pip
+### Option B: Install via `pip`
 ```powershell
 pip install git+https://github.com/Destroyer-official/PaperScreen.git
 paperscreen on
@@ -69,73 +70,86 @@ python -m paperscreen on
 
 ---
 
-## Desktop Integration & Controls
+## Parchment Studio GUI
 
-### Global Hotkeys
-- **`Ctrl + Alt + P`**: Toggle Paper Mode on or off instantly.
-- **`Ctrl + Alt + N`**: Cycle through presets (`Paper` &rarr; `Sepia` &rarr; `Warm Reading` &rarr; `E-Ink` &rarr; `Kindle Warm` &rarr; `Amber Candle` &rarr; `Night Paper` &rarr; `Inverted Paper`).
+Launch the built-in 4-tab Tkinter calibration workspace (no third-party GUI packages required):
 
-### System Tray Interface
-When active, PaperScreen runs in the system tray with a custom parchment paper icon:
-- **Left Click**: Open the context menu.
-- **Double Click**: Toggle paper mode on/off.
-- **Right Click**: Quick access to presets, backlight levels (`25%` to `100%`), 20-20-20 breaks, font smoothing toggle, and settings.
-
-### Visual Preferences & Calibration GUI
-Launch the built-in Tkinter preferences dialog to calibrate color temperature, desaturation, contrast, and black/white floors with real-time preview:
 ```powershell
-python -m paperscreen settings
+paperscreen settings
 # Or
-python -m paperscreen config --gui
+paperscreen config --gui
 ```
+
+- **Tab 1 — `Display & Matrix`**: 10 clickable visual preset swatch cards, `Classic` / `Bradford CAT` color model toggle, Invert Dark Paper toggle, live **Simulated Reading & Syntax Code Preview** card, and real-time **APCA $L_c$ / WCAG / mDER / Eye mEDI** telemetry.
+- **Tab 2 — `Circadian & Apps`**: Day/night backlight sliders, interactive **24-hour Circadian Curve** (showing twilight ramp & Brown `<= 10 lx` melatonin protection band), opt-in NOAA solar timing, hardware VCP RGB gain, content-adaptive APL glare guard, Ambient Light Sensor check, fullscreen auto-pause, excluded apps, and per-app presets (`app_presets`).
+- **Tab 3 — `Breaks & Ergonomics`**: Presentation-aware 20-20-20 timer intervals, TFOS slow complete blink cues, daily adherence counters with **Take Break Now** action, ClearType grayscale font smoothing toggle, hotkey control, and viewing-distance / screen-diagonal geometry inputs.
+- **Tab 4 — `Hardware & Doctor`**: Non-blocking DDC/CI & WMI monitor scan showing live VCP Contrast/RGB gains with per-monitor brightness offset spinboxes (`-50%` to `+50%`), Windows 11 GPU `MHC2` ICC profile install/export/reset controls, and live Windows display diagnostics & repair.
+
+---
+
+## Desktop Integration & CLI
+
+### Global Hotkeys & System Tray
+- **`Ctrl + Alt + P`**: Instant toggle on/off (restores brightness and font smoothing without exiting daemon).
+- **`Ctrl + Alt + N`**: Cycle presets (`Paper` -> `Sepia` -> `Warm Reading` -> `E-Ink` -> `E-Ink Warm` -> `Amber Candle` -> `Night Paper` -> `Inverted Paper`).
+- **System Tray Icon**: Left-click for menu, double-click to toggle, right-click for presets, backlight levels (`25%`–`100%`), breaks (`Take Break Now`, `Snooze 30m`), font smoothing, and Studio Settings.
 
 ### CLI Command Reference
 
 | Command | Description |
 |---|---|
-| `paperscreen on` | Activate paper mode (launches resident daemon with tray icon) |
-| `paperscreen on --preset amber_candle` | Activate with a specific preset |
-| `paperscreen off` | Revert display to neutral identity, restore hardware state, and exit |
-| `paperscreen toggle` | Toggle paper mode on or off |
-| `paperscreen cycle` | Advance to the next preset (equivalent to `Ctrl+Alt+N`) |
-| `paperscreen status` | Report active engine state, PID, preset, and monitor brightness |
-| `paperscreen monitors` | List detected monitors and current DDC/WMI brightness levels |
-| `paperscreen doctor` | Run environment diagnostics (APIs, DDC, HDR, conflicts) |
-| `paperscreen doctor --repair` | Reset display matrix to identity, restore unrestored backlight, and reset smoothing |
-| `paperscreen break --detached` | Run the 20-20-20 break timer in the background |
-| `paperscreen autostart --enable` | Register PaperScreen in HKCU Run to start at Windows login |
-| `paperscreen config --set key=value` | Update persistent configuration options |
+| `paperscreen on [--preset NAME] [--no-backlight]` | Start resident daemon, apply paper mode, and register system tray |
+| `paperscreen off` | Revert display to neutral identity, restore backlight/ClearType/RGB gains, and exit |
+| `paperscreen toggle` | Toggle active paper mode state on the resident daemon |
+| `paperscreen cycle` (alias `next`) | Advance to the next preset cleanly |
+| `paperscreen status` | JSON report of engine state, PID, ergonomics (APCA/mDER/mEDI), circadian phase, and break stats |
+| `paperscreen settings` | Launch Parchment Studio calibration window |
+| `paperscreen monitors [--vcp]` | Enumerate DDC/CI and WMI displays plus VESA VCP contrast (`0x12`) & RGB gains (`0x16/18/1A`) |
+| `paperscreen circadian` | Report offline NOAA solar elevation, twilight blend, melatonin protection state, and targets |
+| `paperscreen ambient` | Read Windows Ambient Light Sensor (lux) and recommended brightness |
+| `paperscreen matrix [--preset P] [--science S]` | Print 5x5 matrix, rendered endpoints, APCA $L_c$, mDER, and ocular mEDI |
+| `paperscreen profile --list \| --apply \| --export PATH \| --reset` | Inspect CCD targets or generate/associate pure-Python ICC v4.3 `MHC2` profiles |
+| `paperscreen doctor [--repair]` | Run API/DDC/Windows 11 HDR & ACM/Night Light/ALS checks or repair stuck hardware/journal state |
+| `paperscreen break [--detached] [--once]` | Run standalone 20-20-20 reminder or detached break worker |
+| `paperscreen autostart --enable \| --disable` | Manage `HKCU\...\Run` login entry |
+| `paperscreen config --show \| --get K \| --set K=V \| --gui` | Inspect, update, or visually edit persistent config |
+| `paperscreen log [--lines N] [--clear]` | View or clear `%APPDATA%\PaperScreen\paperscreen.log` |
 
 ---
 
-## Reliability & Architecture
+## Configuration & Architecture
 
-- **Session-Bound Magnification Effect**: The Windows Magnification API color effect is maintained by the resident daemon process. When stopped or terminated, DWM automatically reverts the color transform back to neutral identity; manual repair (`paperscreen doctor --repair`) is provided as an emergency recovery path.
-- **Workstation Lock Isolation**: Listens for `WM_WTSSESSION_CHANGE` via Terminal Services (`wtsapi32.dll`) to reset transforms to neutral identity upon workstation lock (`Win+L`), preventing matrix leakage on the secure desktop or Windows Hello camera, and restoring active presets upon unlock.
-- **Re-Entrant Locking & Idle Waiting**: Transition routines use `threading.RLock()` and a monotonic generation counter to prevent deadlocks when tray events arrive during animations. The main loop uses `MsgWaitForMultipleObjects` to achieve **0% idle CPU utilization** while responding instantly to messages.
-- **Fail-Closed Cross-Process State Journal**: Hardware brightness and font-smoothing states are recorded in `%APPDATA%\PaperScreen\state.json`, protected by a 64-bit cross-process Windows Named Mutex (`Local\PaperScreenJournalMutex`) that fails closed if acquisition is blocked or times out. Atomic file replacement (`os.replace` after `os.fsync`) prevents corruption.
-- **Offline Solar Circadian Calculation**: When `solar_circadian = true`, approximate sunrise and sunset times are computed locally using NOAA solar geometry algorithms (Meeus/Spencer formulas) from your system timezone or configured coordinates, without external network requests.
-- **Explorer Recovery**: Intercepts the `TaskbarCreated` broadcast message to restore the notification tray icon if `explorer.exe` restarts.
+Configuration is stored cleanly in `%APPDATA%\PaperScreen\config.json` (see [DOCUMENTATION.md](DOCUMENTATION.md) for full schema details, including `app_presets`, `monitor_offsets`, `color_science`, `melanopic_guard`, `hardware_rgb_gain`, `content_adaptive_dimming`, and `ambient_auto_brightness`).
 
----
-
-## Hardware Compatibility & Limitations
-
-- **DDC/CI Support**: External monitor backlight control requires a display and cable (HDMI, DisplayPort, or USB-C DisplayPort Alternate Mode) that passes DDC/CI I2C signals. Certain USB hubs, docks, or display converters do not pass DDC signals; in those cases, PaperScreen logs a diagnostic warning and relies on matrix tone-mapping.
-- **Multi-Monitor Global Effect**: Because `MagSetFullscreenColorEffect` operates at the DWM virtual-desktop composition level, the color transform applies across all connected monitors simultaneously.
-- **Windows HDR**: On displays running Windows HDR (Advanced Color / scRGB 16-bit floating point), Magnification API 8-bit transformations may be tone-mapped by the GPU display driver. Run `paperscreen doctor` to verify your display configuration.
+### Engineering Guarantees
+- **Session-Bound Magnification API**: DWM tears down process transforms automatically upon exit; emergency cleanup (`paperscreen doctor --repair`) resets matrix, DDC brightness, VCP RGB gains, ClearType smoothing, and MHC2 associations transactionally.
+- **Workstation Lock Isolation**: Listens for `WM_WTSSESSION_CHANGE` via `wtsapi32.dll` to neutralize the matrix on lock (`Win+L` / secure desktop / Windows Hello) and restore upon unlock.
+- **0% Idle CPU Event Loop**: Uses `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` with re-entrant `threading.RLock()` and generation counters so animations never collide with tray commands.
+- **Fail-Closed Cross-Process State Journal**: `%APPDATA%\PaperScreen\state.json` is guarded by Windows Named Mutex `Local\PaperScreenJournalMutex` (5 s timeout) and atomic `os.fsync()` + `os.replace()` swaps.
+- **Sleep / Wake & Explorer Recovery**: Re-syncs color and backlight on `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC`) and re-adds the tray icon on `TaskbarCreated`.
 
 ---
 
-## Testing
+## Hardware Compatibility & Advisories
 
-PaperScreen includes an automated test suite verifying matrix mathematics, circadian schedules, Win32 memory alignments, transactional recovery, and failure-path resilience:
+- **DDC/CI Requirements**: External monitor brightness and VCP RGB gain control require DDC/CI enabled in the monitor OSD over DisplayPort, HDMI, or USB-C DP Alt Mode. Docks/adapters that strip I2C fall back gracefully to software luminance/matrix control.
+- **Multi-Monitor Calibration**: `MagSetFullscreenColorEffect` applies at the virtual desktop composition level; combine `monitor_offsets` (independent DDC/WMI luminance trimming) and per-display `paperscreen profile --apply` (`MHC2`) for heterogeneous multi-monitor setups.
+- **Windows Night Light & HDR**: Avoid running Windows Night Light alongside PaperScreen so two warmth transforms do not stack (`paperscreen doctor` checks this automatically). Under Windows 11 HDR, prefer `paperscreen profile --apply` (`MHC2`) for GPU-native LUT/matrix transformation.
+
+---
+
+## Building & Testing
 
 ```powershell
-pytest -v
+# Run full test suite (pytest or stdlib unittest)
+python -W default -m pytest -v
+python -m unittest discover -s tests
+
+# Build standalone single-file executable (requires PyInstaller for packaging only)
+python build_exe.py
 ```
 
-*86 automated tests, 100% pass rate.*
+*122 automated tests covering colorimetry/APCA/CIE S 026 metrology, continuous circadian curves, Win32 struct layouts, DDC/WMI offsets, ICC/MHC2 generation, daemon lifecycle/locking, and Parchment Studio GUI interactions.*
 
 ---
 

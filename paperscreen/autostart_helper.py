@@ -16,8 +16,10 @@ def main() -> int:
 
     cfg = config.load()
     if cfg.get("preset", "paper") != "off":
+        # Daemon runs BreakScheduler internally when active
         paper_engine.apply(set_backlight=True)
-    if cfg.get("breaks_enabled", True):
+    elif cfg.get("breaks_enabled", True):
+        # Break-only mode when color engine is disabled
         breaks.run_detached(cfg["break_interval_minutes"], cfg["break_duration_seconds"])
     return 0
 

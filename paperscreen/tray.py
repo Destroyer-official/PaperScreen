@@ -99,10 +99,15 @@ CMD_BRI_25 = 1034
 
 CMD_BREAK_TOGGLE = 1040
 CMD_BREAK_NOW = 1041
+CMD_BREAK_SNOOZE = 1042
 
 CMD_SMOOTHING_TOGGLE = 1050
 CMD_AUTOSTART_TOGGLE = 1051
 CMD_DOCTOR = 1052
+CMD_AMBIENT_CHECK = 1053
+CMD_APL_TOGGLE = 1054
+CMD_VCP_RGB_TOGGLE = 1055
+CMD_MEL_GUARD_TOGGLE = 1056
 CMD_SETTINGS = 1060
 CMD_SESSION_LOCK = 1080
 CMD_SESSION_UNLOCK = 1081
@@ -169,12 +174,19 @@ class ICONINFO(ctypes.Structure):
 
 
 def _create_paper_icon(active: bool = True) -> wintypes.HICON:
-    """Generate a clean 16x16 paper sheet icon in memory."""
+    """Generate a crisp DPI-scaled parchment paper sheet icon in memory."""
     u32 = winlib.user32()
     g32 = winlib.gdi32()
 
-    # Create 16x16 mask and color bitmaps
-    width, height = 16, 16
+    # Query OS small-icon dimensions (16 on 100% DPI, 24 on 150%, 32 on 200%)
+    SM_CXSMICON = 49
+    SM_CYSMICON = 50
+    try:
+        width = max(16, min(64, int(u32.GetSystemMetrics(SM_CXSMICON) or 16)))
+        height = max(16, min(64, int(u32.GetSystemMetrics(SM_CYSMICON) or 16)))
+    except Exception:
+        width, height = 16, 16
+
     hdc_screen = u32.GetDC(None)
     hdc_mem = g32.CreateCompatibleDC(hdc_screen)
 
@@ -209,9 +221,6 @@ def _create_paper_icon(active: bool = True) -> wintypes.HICON:
 
     hbm_mask = g32.CreateBitmap(width, height, 1, 1, None)
 
-    # Color values (BGRA)
-    # Active: warm parchment #F3EBDD with charcoal border #2E2A26
-    # Inactive: muted slate gray #888888
     if active:
         bg_color = (0xDD, 0xEB, 0xF3, 0xFF)  # BGRA parchment
         border = (0x26, 0x2A, 0x2E, 0xFF)    # BGRA charcoal
@@ -221,23 +230,32 @@ def _create_paper_icon(active: bool = True) -> wintypes.HICON:
         border = (0x55, 0x55, 0x55, 0xFF)
         line_color = (0x88, 0x88, 0x88, 0xFF)
 
-    # Fill pixel array
+    # Scale normalized 16x16 sheet geometry to current DPI icon size
+    x0 = max(1, round(2 * width / 16))
+    x1 = min(width - 2, round(13 * width / 16))
+    y0 = max(1, round(1 * height / 16))
+    y1 = min(height - 2, round(14 * height / 16))
+    lx0 = x0 + max(1, round(2 * width / 16))
+    lx1 = x1 - max(1, round(2 * width / 16))
+    stroke = max(1, width // 16)
+    line_ys = {
+        round(4 * height / 16),
+        round(7 * height / 16),
+        round(10 * height / 16),
+    }
+
     buffer = (ctypes.c_uint8 * (width * height * 4)).from_address(p_bits.value)
     for y in range(height):
         for x in range(width):
             idx = (y * width + x) * 4
-            # Draw paper rectangle from x=2..13, y=1..14
-            if 2 <= x <= 13 and 1 <= y <= 14:
-                # Border
-                if x == 2 or x == 13 or y == 1 or y == 14:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                if x < x0 + stroke or x > x1 - stroke or y < y0 + stroke or y > y1 - stroke:
                     buffer[idx : idx + 4] = border
-                # Simulated text lines
-                elif y in (4, 7, 10) and 4 <= x <= 11:
+                elif any(abs(y - ly) < stroke for ly in line_ys) and lx0 <= x <= lx1:
                     buffer[idx : idx + 4] = line_color
                 else:
                     buffer[idx : idx + 4] = bg_color
             else:
-                # Transparent outside
                 buffer[idx : idx + 4] = (0, 0, 0, 0)
 
     u32.ReleaseDC(None, hdc_screen)
@@ -427,9 +445,29 @@ class SystemTray:
 
         # Breaks Submenu
         breaks_on = cfg.get("breaks_enabled", True)
+        b_stats = j.get("break_stats") or {}
         u32.AppendMenuW(h_breaks, MF_STRING | (MF_CHECKED if breaks_on else 0), CMD_BREAK_TOGGLE, "20-20-20 Reminders")
         u32.AppendMenuW(h_breaks, MF_STRING, CMD_BREAK_NOW, "Take Break Now (20s)")
+        u32.AppendMenuW(h_breaks, MF_STRING, CMD_BREAK_SNOOZE, "Snooze Breaks (30 min)")
+        if b_stats:
+            u32.AppendMenuW(h_breaks, MF_SEPARATOR, 0, None)
+            u32.AppendMenuW(
+                h_breaks,
+                MF_STRING | MF_DISABLED,
+                CMD_HEADER,
+                f"Today: {b_stats.get('taken', 0)} taken / {b_stats.get('skipped', 0)} skipped",
+            )
         u32.AppendMenuW(h_menu, MF_POPUP, h_breaks, "Eye Breaks")
+
+        # Adaptive Ergonomics Submenu
+        h_ergo = u32.CreatePopupMenu()
+        mel_on = cfg.get("melanopic_guard", True)
+        apl_on = cfg.get("content_adaptive_dimming", False)
+        vcp_on = cfg.get("hardware_rgb_gain", False)
+        u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if mel_on else 0), CMD_MEL_GUARD_TOGGLE, "Brown 10-lux Melatonin Guard")
+        u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if apl_on else 0), CMD_APL_TOGGLE, "Content Glare Guard (APL)")
+        u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if vcp_on else 0), CMD_VCP_RGB_TOGGLE, "Hardware Monitor RGB Gain (VCP)")
+        u32.AppendMenuW(h_menu, MF_POPUP, h_ergo, "Adaptive Ergonomics")
 
         u32.AppendMenuW(h_menu, MF_SEPARATOR, 0, None)
 
@@ -450,6 +488,7 @@ class SystemTray:
 
         # Preferences, Diagnostics & Exit
         u32.AppendMenuW(h_menu, MF_STRING, CMD_SETTINGS, "Preferences & Settings...")
+        u32.AppendMenuW(h_menu, MF_STRING, CMD_AMBIENT_CHECK, "Check Ambient Light (ALS)...")
         u32.AppendMenuW(h_menu, MF_STRING, CMD_DOCTOR, "Diagnostics (Doctor)...")
         u32.AppendMenuW(h_menu, MF_SEPARATOR, 0, None)
         u32.AppendMenuW(h_menu, MF_STRING, CMD_EXIT, "Exit PaperScreen")
@@ -539,9 +578,14 @@ __all__ = [
     "CMD_BRI_25",
     "CMD_BREAK_TOGGLE",
     "CMD_BREAK_NOW",
+    "CMD_BREAK_SNOOZE",
     "CMD_SMOOTHING_TOGGLE",
     "CMD_AUTOSTART_TOGGLE",
     "CMD_DOCTOR",
+    "CMD_AMBIENT_CHECK",
+    "CMD_APL_TOGGLE",
+    "CMD_VCP_RGB_TOGGLE",
+    "CMD_MEL_GUARD_TOGGLE",
     "CMD_SETTINGS",
     "CMD_SESSION_LOCK",
     "CMD_SESSION_UNLOCK",

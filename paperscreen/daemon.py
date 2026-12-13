@@ -26,7 +26,21 @@ import threading
 import time
 from ctypes import wintypes
 
-from . import backlight, cleartype, color_matrix, config, logger, signals, toasts, tray, winlib
+from . import (
+    ambient,
+    backlight,
+    breaks,
+    circadian,
+    cleartype,
+    color_matrix,
+    config,
+    logger,
+    signals,
+    spawn,
+    toasts,
+    tray,
+    winlib,
+)
 
 POLL_SECONDS = 0.5
 TRANSITION_SECONDS = 1.0
@@ -57,11 +71,32 @@ _transition_lock = threading.RLock()
 _transition_generation = 0
 
 
-def matrix_for(preset: str, night: bool = False):
-    cfg = config.load()
+def matrix_for(
+    preset: str,
+    night: bool = False,
+    cfg: Optional[dict] = None,
+    night_blend: Optional[float] = None,
+    melatonin_blend: float = 0.0,
+    apl_scale: float = 1.0,
+):
+    if cfg is None:
+        cfg = config.load()
+    sci = cfg.get("color_science", "classic")
     dim = night and cfg.get("night_dim_matrix", False)
+    scale = max(0.70, min(1.0, float(apl_scale)))
     if preset == "auto":
-        m = color_matrix.preset("nightpaper" if night else "paper")
+        if cfg.get("circadian_continuous", True):
+            c_st = circadian.circadian_state(cfg=cfg) if night_blend is None else None
+            blend = night_blend if night_blend is not None else c_st["night_blend"]
+            m_blend = melatonin_blend if night_blend is not None else c_st.get("melatonin_blend", 0.0)
+            m = color_matrix.adaptive_paper_matrix(
+                blend,
+                color_science=sci,
+                night_dim_matrix=cfg.get("night_dim_matrix", False),
+                melatonin_blend=m_blend,
+            )
+        else:
+            m = color_matrix.preset("nightpaper" if night else "paper", color_science=sci)
     elif preset in color_matrix.PRESET_VALUES:
         params = dict(color_matrix.PRESET_VALUES[preset])
         if dim and "luminance" not in params:
@@ -72,11 +107,12 @@ def matrix_for(preset: str, night: bool = False):
                 desaturation=cfg.get("desaturation", params.get("desaturation", 0.20)),
                 black_floor=cfg.get("black_floor", params.get("black_floor", 0.10)),
                 white_ceiling=cfg.get("white_ceiling", params.get("white_ceiling", 0.90)),
+                luminance=params.get("luminance", 1.0),
             )
         else:
-            m = color_matrix.paper_matrix(**params)
+            m = color_matrix.paper_matrix(**params, color_science=sci)
     elif preset in color_matrix.PRESETS:
-        m = color_matrix.preset(preset)
+        m = color_matrix.preset(preset, color_science=sci)
     else:
         if cfg.get("invert_luminance", False) or preset == "inverted_paper":
             m = color_matrix.inverted_paper_matrix(
@@ -84,6 +120,7 @@ def matrix_for(preset: str, night: bool = False):
                 desaturation=cfg.get("desaturation", 0.20),
                 black_floor=cfg.get("black_floor", 0.10),
                 white_ceiling=cfg.get("white_ceiling", 0.90),
+                luminance=0.85 if dim else 1.0,
             )
         else:
             m = color_matrix.paper_matrix(
@@ -93,7 +130,13 @@ def matrix_for(preset: str, night: bool = False):
                 white_ceiling=cfg["white_ceiling"],
                 contrast=cfg["contrast"],
                 luminance=0.85 if dim else 1.0,
+                color_science=sci,
             )
+    if scale < 0.999 and preset != "off":
+        m = tuple(
+            tuple((m[r][c] * scale if (c < 3 and r != 3) else m[r][c]) for c in range(5))
+            for r in range(5)
+        )
     return m
 
 
@@ -179,6 +222,71 @@ class Daemon:
         self.tray_icon: tray.SystemTray | None = None
         self.last_matrix = None
         self.session_locked = False
+        self.break_scheduler = breaks.BreakScheduler()
+        self.last_circadian_backlight: Optional[int] = None
+        self.last_ambient_check: float = 0.0
+        self._ambient_busy: bool = False
+        self._last_ambient_backlight: Optional[int] = None
+        self._apl_ema: float = 0.5
+        self._last_apl_check: float = 0.0
+        self._last_vcp_kelvin: Optional[int] = None
+
+    def _sync_hardware_rgb(self, preset: str, cfg: dict, c_state: Optional[dict] = None) -> None:
+        """Apply hardware DDC/CI VCP RGB gain warmth if `hardware_rgb_gain` is enabled."""
+        if not cfg.get("hardware_rgb_gain", False):
+            return
+        try:
+            if preset == "auto":
+                st = c_state or circadian.circadian_state(cfg=cfg)
+                k_val = int(st.get("target_kelvin", 4400))
+            elif preset in color_matrix.PRESET_VALUES:
+                k_val = int(color_matrix.PRESET_VALUES[preset].get("kelvin", 4400))
+            else:
+                k_val = int(cfg.get("kelvin", 4400))
+            if self._last_vcp_kelvin is None or abs(k_val - self._last_vcp_kelvin) >= 150:
+                backlight.set_rgb_gains(color_matrix.tint_gains(k_val))
+                self._last_vcp_kelvin = k_val
+        except Exception as exc:
+            logger.debug(f"_sync_hardware_rgb failed: {exc}")
+
+    def _is_standalone_breaks_running(self) -> bool:
+        """Return True if an independent `paperscreen break` timer holds its mutex."""
+        if sys.platform != "win32":
+            return False
+        try:
+            k32 = winlib.kernel32()
+            SYNCHRONIZE = 0x00100000
+            h = k32.OpenMutexW(SYNCHRONIZE, False, breaks._BREAKS_MUTEX_NAME)
+            if h:
+                k32.CloseHandle(h)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _maybe_sync_ambient(self, now: float) -> None:
+        """Non-blocking background Ambient Light Sensor poll (every 60s)."""
+        if self._ambient_busy or (now - self.last_ambient_check) < 60.0:
+            return
+        self.last_ambient_check = now
+        self._ambient_busy = True
+
+        def _worker():
+            try:
+                lux = ambient.read_lux(use_cache=False)
+                if lux is not None:
+                    rec = ambient.recommended_brightness_from_lux(lux)
+                    if self._last_ambient_backlight is None or abs(rec - self._last_ambient_backlight) >= 5:
+                        cfg_now = config.load()
+                        backlight.set_brightness(rec, offsets=cfg_now.get("monitor_offsets"))
+                        self._last_ambient_backlight = rec
+                        logger.info(f"ALS ambient match: {lux} lux -> {rec}% brightness")
+            except Exception as exc:
+                logger.debug(f"Ambient auto-brightness sync failed: {exc}")
+            finally:
+                self._ambient_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # ---------------- hotkey & menu handling ----------------
 
@@ -187,17 +295,27 @@ class Daemon:
         j = signals.load()
         cfg = config.load()
         p = preset or j.get("preset") or cfg.get("preset", "paper")
-        night = config.is_night()
-        target = matrix_for(p, night)
+        c_state = circadian.circadian_state(cfg=cfg)
+        night = c_state["is_night"] if cfg.get("solar_circadian") else config.is_night()
+        target = matrix_for(
+            p, night, cfg=cfg,
+            night_blend=c_state["night_blend"],
+            melatonin_blend=c_state.get("melatonin_blend", 0.0),
+        )
         signals.update(active=True, preset=p, status="ready", preview_matrix=None)
         _lerp_apply(target)
         self.current_preset, self.current_night = p, night
         self.last_matrix = target
-        level = cfg["backlight_night"] if night else cfg["backlight_day"]
+        if p == "auto" and cfg.get("circadian_continuous", True):
+            level = c_state["target_backlight"]
+        else:
+            level = cfg["backlight_night"] if night else cfg["backlight_day"]
+        self.last_circadian_backlight = level
         try:
-            backlight.set_brightness(level)
+            backlight.set_brightness(level, offsets=cfg.get("monitor_offsets"))
         except Exception as exc:
             logger.debug(f"turn_on backlight set: {exc}", exc)
+        self._sync_hardware_rgb(p, cfg, c_state)
         if cfg.get("grayscale_smoothing"):
             try:
                 cleartype.enable_grayscale_smoothing()
@@ -217,6 +335,7 @@ class Daemon:
         if cfg.get("restore_backlight_on_exit", True):
             try:
                 backlight.restore()
+                backlight.restore_rgb_gains()
             except Exception as exc:
                 logger.debug(f"turn_off backlight restore: {exc}", exc)
         try:
@@ -234,7 +353,7 @@ class Daemon:
             if self.tray_icon:
                 self.tray_icon.show_balloon("PaperScreen", "Paper mode turned off.")
             else:
-                toasts.show("PaperScreen", "Paper mode turned off.")
+                toasts.show_async("PaperScreen", "Paper mode turned off.")
         else:
             self.turn_on()
             p = signals.load().get("preset") or "paper"
@@ -242,7 +361,7 @@ class Daemon:
             if self.tray_icon:
                 self.tray_icon.show_balloon("PaperScreen", f"Paper mode active ({title}).")
             else:
-                toasts.show("PaperScreen", f"Paper mode active ({title}).")
+                toasts.show_async("PaperScreen", f"Paper mode active ({title}).")
 
     def on_cycle_preset(self) -> None:
         """Cycle to next preset in CYCLE_PRESETS (Ctrl+Alt+N)."""
@@ -254,14 +373,16 @@ class Daemon:
         except ValueError:
             next_preset = CYCLE_PRESETS[0]
         signals.update(active=True, preset=next_preset)
-        _lerp_apply(matrix_for(next_preset, config.is_night()))
+        cfg = config.load()
+        _lerp_apply(matrix_for(next_preset, config.is_night(), cfg=cfg))
         self.current_preset = next_preset
+        self._sync_hardware_rgb(next_preset, cfg)
         title = next_preset.replace("_", " ").title()
         if self.tray_icon:
             self.tray_icon.update_tooltip(f"PaperScreen - Active: {title}", active=True)
             self.tray_icon.show_balloon("PaperScreen Preset", f"Switched to {title}")
         else:
-            toasts.show("PaperScreen", f"Switched to {title}")
+            toasts.show_async("PaperScreen", f"Switched to {title}")
 
     def handle_menu_command(self, cmd_id: int) -> None:
         """Handle context menu selections from the system tray."""
@@ -307,8 +428,10 @@ class Daemon:
             }
             new_preset = mapping[cmd_id]
             signals.update(active=True, preset=new_preset)
-            _lerp_apply(matrix_for(new_preset, config.is_night()))
+            cfg = config.load()
+            _lerp_apply(matrix_for(new_preset, config.is_night(), cfg=cfg))
             self.current_preset = new_preset
+            self._sync_hardware_rgb(new_preset, cfg)
             if self.tray_icon:
                 self.tray_icon.update_tooltip(f"PaperScreen - Active: {new_preset.title()}", active=True)
 
@@ -326,18 +449,47 @@ class Daemon:
                 tray.CMD_BRI_40: 40,
                 tray.CMD_BRI_25: 25,
             }
-            backlight.set_brightness(bri_map[cmd_id])
+            cfg_now = config.load()
+            backlight.set_brightness(bri_map[cmd_id], offsets=cfg_now.get("monitor_offsets"))
 
         elif cmd_id == tray.CMD_BREAK_TOGGLE:
             cfg = config.load()
             cfg["breaks_enabled"] = not cfg.get("breaks_enabled", True)
             config.save(cfg)
+            if cfg["breaks_enabled"]:
+                self.break_scheduler.reset()
             if self.tray_icon:
                 st = "enabled" if cfg["breaks_enabled"] else "disabled"
                 self.tray_icon.show_balloon("PaperScreen Breaks", f"20-20-20 break reminders {st}.")
 
         elif cmd_id == tray.CMD_BREAK_NOW:
-            toasts.show("PaperScreen Break", "Look at something ~6 m (20 ft) away for 20 seconds.", reminder=True)
+            self.break_scheduler.reset()
+            toasts.show_async(
+                "PaperScreen Eye Break (20-20-20)",
+                "Look ~6 m (20 ft) away for 20 s, and take 5 slow complete blinks.",
+                reminder=True,
+            )
+
+        elif cmd_id == tray.CMD_BREAK_SNOOZE:
+            self.break_scheduler.snooze(30)
+            if self.tray_icon:
+                self.tray_icon.show_balloon("PaperScreen Breaks", "20-20-20 reminders snoozed for 30 minutes.")
+
+        elif cmd_id == tray.CMD_AMBIENT_CHECK:
+            def _als_worker():
+                st = ambient.status()
+                if st["available"]:
+                    msg = (
+                        f"Room light: {st['lux']} lux ({st['environment'].replace('_', ' ')})\n"
+                        f"Recommended brightness: {st['recommended_brightness']}%"
+                    )
+                else:
+                    msg = "No Windows Ambient Light Sensor detected on this PC."
+                if self.tray_icon:
+                    self.tray_icon.show_balloon("PaperScreen Ambient Light", msg)
+                else:
+                    toasts.show("PaperScreen Ambient Light", msg)
+            threading.Thread(target=_als_worker, daemon=True).start()
 
         elif cmd_id == tray.CMD_SMOOTHING_TOGGLE:
             cfg = config.load()
@@ -361,17 +513,60 @@ class Daemon:
                 pass
             cli.autostart(enable=not is_auto, disable=is_auto)
 
+        elif cmd_id == tray.CMD_APL_TOGGLE:
+            cfg = config.load()
+            cfg["content_adaptive_dimming"] = not cfg.get("content_adaptive_dimming", False)
+            config.save(cfg)
+            if self.tray_icon:
+                st = "enabled" if cfg["content_adaptive_dimming"] else "disabled"
+                self.tray_icon.show_balloon("PaperScreen Glare Guard", f"Content-adaptive APL dimming {st}.")
+
+        elif cmd_id == tray.CMD_VCP_RGB_TOGGLE:
+            cfg = config.load()
+            new_val = not cfg.get("hardware_rgb_gain", False)
+            cfg["hardware_rgb_gain"] = new_val
+            config.save(cfg)
+            if new_val:
+                self._last_vcp_kelvin = None
+                self._sync_hardware_rgb(self.current_preset or cfg["preset"], cfg)
+            else:
+                backlight.restore_rgb_gains()
+                self._last_vcp_kelvin = None
+            if self.tray_icon:
+                st = "enabled" if new_val else "disabled (restored)"
+                self.tray_icon.show_balloon("PaperScreen Hardware RGB", f"DDC/CI RGB Gain warmth {st}.")
+
+        elif cmd_id == tray.CMD_MEL_GUARD_TOGGLE:
+            cfg = config.load()
+            cfg["melanopic_guard"] = not cfg.get("melanopic_guard", True)
+            config.save(cfg)
+            if self.tray_icon:
+                st = "enabled" if cfg["melanopic_guard"] else "disabled"
+                self.tray_icon.show_balloon("PaperScreen Melatonin Guard", f"Brown 10-lux evening guard {st}.")
+
         elif cmd_id == tray.CMD_SETTINGS:
-            from . import settings_gui
-            threading.Thread(target=settings_gui.open_settings_gui, daemon=True).start()
+            target_args = ["settings"] if getattr(sys, "frozen", False) else ["paperscreen", "settings"]
+            pid = spawn.start_detached(target_args)
+            if not pid:
+                from . import settings_gui
+                threading.Thread(target=settings_gui.open_settings_gui, daemon=True).start()
 
         elif cmd_id == tray.CMD_DOCTOR:
             hdr_info = winlib.get_advanced_color_info()
-            hdr_str = "HDR enabled" if any(h.get("hdr_enabled") for h in hdr_info) else "SDR (normal)"
+            modes = ", ".join(
+                f"{h.get('name', 'Display')}: {h.get('active_color_mode', 'SDR')}"
+                + (f" ({h['sdr_white_level_nits']} nits)" if h.get("sdr_white_level_nits") else "")
+                for h in hdr_info
+            ) or "SDR (normal)"
             j = signals.load()
             has_failed = bool(j.get("backlight_failed") or j.get("status") == "failed")
             status_str = "Degraded (Hardware Warnings)" if has_failed else "Optimal"
-            msg = f"Mode: {self.current_preset or 'paper'}\nDisplay: {hdr_str}\nStatus: {status_str}"
+            cur_m = self.last_matrix if isinstance(self.last_matrix, tuple) else matrix_for(self.current_preset or "paper", False)
+            erg = color_matrix.analyze_matrix(cur_m)
+            msg = (
+                f"Mode: {self.current_preset or 'paper'} | APCA Lc: {erg['apca_lc']} | mDER: {erg['melanopic_der']}\n"
+                f"Display: {modes}\nStatus: {status_str}"
+            )
             if self.tray_icon:
                 self.tray_icon.show_balloon("PaperScreen Diagnostics", msg)
 
@@ -408,6 +603,7 @@ class Daemon:
         elif cmd_id == tray.CMD_EXIT:
             _lerp_apply(color_matrix.identity())
             backlight.restore()
+            backlight.restore_rgb_gains()
             cleartype.restore_previous()
             signals.update(active=False, pid=None)
             self.stop.set()
@@ -537,16 +733,53 @@ class Daemon:
 
                     cfg = config.load()
                     preset = j.get("preset") or cfg["preset"]
-                    night = config.is_night()
+                    c_state = circadian.circadian_state(cfg=cfg)
+                    night = c_state["is_night"] if cfg.get("solar_circadian") else config.is_night()
+                    quantized_blend = round(float(c_state["night_blend"]), 2)
+                    quantized_mel = round(float(c_state.get("melatonin_blend", 0.0)), 2)
 
-                    # Auto-pause for fullscreen apps or excluded processes
+                    # Optional Content-Adaptive APL Glare Guard (samples pre-filter desktop luminance ~1 Hz)
+                    apl_scale = 1.0
+                    if cfg.get("content_adaptive_dimming", False):
+                        if (now - self._last_apl_check) >= 1.5:
+                            self._last_apl_check = now
+                            raw_apl = winlib.sample_screen_apl(16)
+                            if raw_apl is not None:
+                                self._apl_ema = 0.25 * raw_apl + 0.75 * self._apl_ema
+                        if self._apl_ema > 0.60:
+                            # Attenuate blinding white documents gently (up to 14% reduction at APL=1.0)
+                            apl_scale = round(1.0 - 0.14 * ((self._apl_ema - 0.60) / 0.40), 2)
+
+                    # Integrated 20-20-20 + Blink-Reset Break Scheduler (defers during fullscreen/presentation)
+                    if cfg.get("breaks_enabled", True) and not self._is_standalone_breaks_running():
+                        quns = winlib.get_user_notification_state()
+                        pres_blocked = (quns in (2, 3, 4, 6)) or winlib.is_foreground_fullscreen()
+                        ev = self.break_scheduler.tick(
+                            enabled=True,
+                            interval_minutes=int(cfg.get("break_interval_minutes", 20)),
+                            duration_seconds=int(cfg.get("break_duration_seconds", 20)),
+                            presentation_blocked=pres_blocked,
+                            blink_prompts=bool(cfg.get("break_blink_prompts", True)),
+                        )
+                        if ev and ev.get("event") == "break_prompt":
+                            toasts.show_async(ev["title"], ev["message"], reminder=True)
+
+                    # Auto-pause for fullscreen apps or excluded processes, and per-app preset overrides
                     paused = False
+                    app_presets = cfg.get("app_presets") or {}
+                    effective_preset = preset
                     if cfg.get("auto_pause_fullscreen", False) and winlib.is_foreground_fullscreen():
                         paused = True
-                    elif cfg.get("excluded_apps"):
+                    elif cfg.get("excluded_apps") or app_presets:
                         fg_proc = winlib.get_foreground_process_name()
-                        if fg_proc and fg_proc in cfg["excluded_apps"]:
+                        if fg_proc and fg_proc in cfg.get("excluded_apps", []):
                             paused = True
+                        elif fg_proc and fg_proc in app_presets:
+                            override = app_presets[fg_proc]
+                            if override == "off":
+                                paused = True
+                            else:
+                                effective_preset = override
 
                     if paused:
                         if self.last_matrix != "paused":
@@ -558,28 +791,49 @@ class Daemon:
                     elif self.last_matrix == "paused":
                         self.last_matrix = None
 
-                    # Check if day/night changed to update backlight automatically (circadian sync)
-                    if night != self.current_night and j.get("active", True):
-                        level = cfg["backlight_night"] if night else cfg["backlight_day"]
-                        try:
-                            backlight.set_brightness(level)
-                            logger.info(f"Circadian transition: backlight adjusted to {level}%")
-                        except Exception as exc:
-                            logger.debug(f"Backlight circadian transition failed: {exc}")
+                    # Opt-in Ambient Light Sensor (ALS) luminance matching OR Circadian backlight sync
+                    if cfg.get("ambient_auto_brightness", False):
+                        self._maybe_sync_ambient(now)
+                    elif j.get("active", True):
+                        if preset == "auto" and cfg.get("circadian_continuous", True):
+                            target_bri = c_state["target_backlight"]
+                            if self.last_circadian_backlight is None or abs(target_bri - self.last_circadian_backlight) >= 3:
+                                try:
+                                    backlight.set_brightness(target_bri, offsets=cfg.get("monitor_offsets"))
+                                    self.last_circadian_backlight = target_bri
+                                    logger.info(f"Circadian continuous transition: backlight adjusted to {target_bri}%")
+                                except Exception as exc:
+                                    logger.debug(f"Backlight circadian transition failed: {exc}")
+                        elif night != self.current_night:
+                            level = cfg["backlight_night"] if night else cfg["backlight_day"]
+                            try:
+                                backlight.set_brightness(level, offsets=cfg.get("monitor_offsets"))
+                                self.last_circadian_backlight = level
+                                logger.info(f"Circadian transition: backlight adjusted to {level}%")
+                            except Exception as exc:
+                                logger.debug(f"Backlight circadian transition failed: {exc}")
 
-                    # Detect if target matrix changed (preset, day/night, or custom config parameters)
-                    target = matrix_for(preset, night)
+                    # Detect if target matrix changed (preset, per-app override, day/night, twilight blend, or custom config)
+                    target = matrix_for(
+                        effective_preset,
+                        night,
+                        cfg=cfg,
+                        night_blend=quantized_blend,
+                        melatonin_blend=quantized_mel,
+                        apl_scale=apl_scale,
+                    )
                     if target != self.last_matrix:
                         _lerp_apply(target)
-                        self.current_preset, self.current_night = preset, night
+                        self.current_preset, self.current_night = effective_preset, night
                         self.last_matrix = target
+                        self._sync_hardware_rgb(effective_preset, cfg, c_state)
                         signals.update(
                             active=True,
                             preset=preset,
                             applied_at=datetime.datetime.now().isoformat(timespec="seconds"),
                         )
                         if self.tray_icon:
-                            self.tray_icon.update_tooltip(f"PaperScreen - Active: {preset.title()}", active=True)
+                            self.tray_icon.update_tooltip(f"PaperScreen - Active: {effective_preset.title()}", active=True)
 
                 # Efficient message wait: sleeps up to 500ms, or wakes instantly when a message arrives
                 u32 = winlib.user32()
@@ -601,6 +855,7 @@ class Daemon:
             if cfg.get("restore_backlight_on_exit", True):
                 try:
                     backlight.restore()
+                    backlight.restore_rgb_gains()
                 except Exception as exc:
                     logger.debug(f"Daemon cleanup backlight restore: {exc}")
             try:
