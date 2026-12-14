@@ -114,12 +114,14 @@ class SettingsWindow:
         self._build_window_icon()
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        try:
-            self.root.update_idletasks()
-            hwnd = winlib.user32().GetParent(self.root.winfo_id()) or self.root.winfo_id()
-            winlib.apply_win11_window_style(hwnd)
-        except Exception:
-            pass
+        if winlib.IS_WINDOWS:
+            try:
+                self.root.update_idletasks()
+                hwnd = winlib.user32().GetParent(self.root.winfo_id()) or self.root.winfo_id()
+                if isinstance(hwnd, int) and not isinstance(hwnd, bool) and hwnd > 0:
+                    winlib.apply_win11_window_style(hwnd)
+            except Exception:
+                pass
 
         # Apply initial preview ONLY if engine is currently active
         if self._is_engine_active() and self.var_live_preview.get():

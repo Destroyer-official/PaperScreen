@@ -442,6 +442,12 @@ class WinlibAplAndDwmTests(unittest.TestCase):
         self.assertGreaterEqual(apl, 0.0)
         self.assertLessEqual(apl, 1.0)
 
+    def test_apply_win11_window_style_rejects_non_int_hwnd(self):
+        self.assertFalse(winlib.apply_win11_window_style(MagicMock()))
+        self.assertFalse(winlib.apply_win11_window_style(True))
+        self.assertFalse(winlib.apply_win11_window_style(0))
+        self.assertFalse(winlib.apply_win11_window_style(-5))
+
 
 class Mhc2ProfileTests(unittest.TestCase):
     def test_build_icc_v4_with_mhc2_tag_and_export(self):

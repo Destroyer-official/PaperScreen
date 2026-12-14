@@ -1035,7 +1035,7 @@ def apply_win11_window_style(
     border_hex: str = "#D8D2C5",
 ) -> bool:
     """Apply Windows 11 DWM rounded corners and custom parchment titlebar chrome."""
-    if not IS_WINDOWS or not hwnd:
+    if not IS_WINDOWS or isinstance(hwnd, bool) or not isinstance(hwnd, int) or hwnd <= 0:
         return False
     try:
         dwm = dwmapi()
