@@ -252,6 +252,10 @@ class Daemon:
         self._polarity_ticks: int = 0
         self._polarity_off_sum: float = 0.0
         self._polarity_on_sum: float = 0.0
+        self._off_exposure_min: float = 0.0
+        self._on_exposure_min: float = 0.0
+        self._continuous_off_min: float = 0.0
+        self._last_polarity_nudge_ts: float = 0.0
 
     def _sync_hardware_rgb(self, preset: str, cfg: dict, c_state: Optional[dict] = None) -> None:
         """Apply hardware DDC/CI VCP RGB gain warmth if `hardware_rgb_gain` is enabled."""
@@ -1050,14 +1054,38 @@ class Daemon:
                                         self._polarity_ticks = 0
                                         self._polarity_off_sum = 0.0
                                         self._polarity_on_sum = 0.0
+                                        self._off_exposure_min = 0.0
+                                        self._on_exposure_min = 0.0
+                                        self._continuous_off_min = 0.0
                                     self._polarity_ticks += 1
-                                    self._polarity_off_sum += float(pg2.get("bright_off_fraction", 0.0)) * 100.0
-                                    self._polarity_on_sum += float(pg2.get("dark_on_fraction", 0.0)) * 100.0
+                                    b_off = float(pg2.get("bright_off_fraction", 0.0))
+                                    d_on = float(pg2.get("dark_on_fraction", 0.0))
+                                    self._polarity_off_sum += b_off * 100.0
+                                    self._polarity_on_sum += d_on * 100.0
+                                    dt_min = 2.0 / 60.0
+                                    if b_off >= 0.50:
+                                        self._off_exposure_min += dt_min
+                                    if d_on >= 0.50:
+                                        self._on_exposure_min += dt_min
+                                    if b_off >= 0.65 and effective_preset != "inverted_paper" and not cfg.get("smart_document_dark", False):
+                                        self._continuous_off_min += dt_min
+                                    else:
+                                        self._continuous_off_min = 0.0
+                                    if self._continuous_off_min >= 90.0 and (now - self._last_polarity_nudge_ts) >= 5400.0:
+                                        self._last_polarity_nudge_ts = now
+                                        toasts.show_async(
+                                            "PaperScreen Polarity Diversity",
+                                            "90+ min continuous bright OFF-pathway pages detected; consider 'Smart Doc Dark' or Inverted Paper for retinal ON/OFF balance.",
+                                            reminder=True,
+                                        )
                                     pol_stats = {
                                         "date": today_iso,
                                         "samples": self._polarity_ticks,
                                         "avg_bright_off_pct": round(self._polarity_off_sum / self._polarity_ticks, 1),
                                         "avg_dark_on_pct": round(self._polarity_on_sum / self._polarity_ticks, 1),
+                                        "off_exposure_minutes": round(self._off_exposure_min, 1),
+                                        "on_exposure_minutes": round(self._on_exposure_min, 1),
+                                        "continuous_off_minutes": round(self._continuous_off_min, 1),
                                     }
                                     signals.update(
                                         glare_2d_metrics={

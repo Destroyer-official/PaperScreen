@@ -1131,6 +1131,13 @@ class FrontierV2TracksTests(unittest.TestCase):
         self.assertTrue(st_amber["amber_photoreversal_active"])
         self.assertLess(st_amber["melanopsin_M"], st_blue["melanopsin_M"])
 
+        # High sleep pressure + elevated |M> near bedtime triggers amber_photoreversal_assist
+        st_assist_in = circadian.default_ode_state(bedtime_hour=23, local_hour=21.5)
+        st_assist_in.update({"R": 0.40, "M": 0.55, "E": 0.05, "process_s": 0.80})
+        st_assist = circadian.step_circadian_ode(st_assist_in, medi_lux=10.0, dt_hours=0.1, local_hour=21.5, bedtime_hour=23)
+        self.assertTrue(st_assist["amber_photoreversal_assist"])
+        self.assertGreaterEqual(st_assist["melatonin_blend"], 0.55)
+
     def test_p3_p4_vcd_tikhonov_zero_chroma_fringing_and_on_boost_gpu(self):
         probe = shader_engine.probe_gpu_shader_pipeline()
         self.assertTrue(probe["supported"])
@@ -1185,6 +1192,14 @@ class FrontierV2TracksTests(unittest.TestCase):
         self.assertIsNotNone(prompt)
         self.assertTrue(prompt["dews_iii_adapted"])
         self.assertGreaterEqual(prompt["effective_interval_minutes"], 12)
+
+        # Streaming pupil_ratio samples feed BlinkCompletenessAnalyzer rolling hippus metrics
+        ana = ocular.BlinkCompletenessAnalyzer(window_sec=60.0)
+        for i in range(60):
+            ana.update(i * 0.1, 0.30, 58.0, pupil_ratio=clean_trace[i])
+        am = ana.metrics()
+        self.assertEqual(am["hippus_confidence"], "ok")
+        self.assertIsNotNone(am["hippus_fatigue_index"])
 
     def test_p6_pareto_optimizer_and_ieee1789_tlm_risk(self):
         par = color_matrix.optimize_melanopic_pareto(min_apca_lc=70.0, target_j_hk=76.0, backlight_pct=40.0)

@@ -85,6 +85,7 @@ class BlinkCompletenessAnalyzer:
         self._blinks: Deque[Tuple[float, bool]] = deque()
         self._distances: Deque[Tuple[float, float]] = deque()
         self._open_ears: Deque[Tuple[float, float]] = deque()
+        self._pupils: Deque[Tuple[float, float]] = deque()
         self._last_t: float = 0.0
         self._first_t: Optional[float] = None
 
@@ -93,6 +94,7 @@ class BlinkCompletenessAnalyzer:
         timestamp: float,
         ear: float,
         distance_cm: Optional[float] = None,
+        pupil_ratio: Optional[float] = None,
     ) -> Optional[str]:
         """Ingest one timestamped EAR observation; returns 'complete' or 'incomplete' on blink end."""
         t = float(timestamp)
@@ -104,6 +106,8 @@ class BlinkCompletenessAnalyzer:
             self._distances.append((t, float(distance_cm)))
         if math.isfinite(ear) and float(ear) >= self.reopen_threshold:
             self._open_ears.append((t, float(ear)))
+        if pupil_ratio is not None and math.isfinite(pupil_ratio) and float(pupil_ratio) > 0.0:
+            self._pupils.append((t, float(pupil_ratio)))
 
         event: Optional[str] = None
         if not self._closing:
@@ -129,6 +133,8 @@ class BlinkCompletenessAnalyzer:
             self._distances.popleft()
         while self._open_ears and self._open_ears[0][0] < cutoff:
             self._open_ears.popleft()
+        while self._pupils and self._pupils[0][0] < cutoff:
+            self._pupils.popleft()
 
         return event
 
@@ -176,6 +182,11 @@ class BlinkCompletenessAnalyzer:
             mean_ibi_sec=mean_ibi,
             blinks_per_min=bpm if total > 0 else None,
         )
+        hippus = None
+        if len(self._pupils) >= 48 and (self._pupils[-1][0] - self._pupils[0][0]) >= 3.0:
+            span = max(1e-3, self._pupils[-1][0] - self._pupils[0][0])
+            fs_est = max(4.0, (len(self._pupils) - 1) / span)
+            hippus = analyze_pupil_hippus([p for _, p in self._pupils], sample_hz=fs_est)
 
         return {
             "blinks_per_min": round(bpm, 1),
@@ -190,6 +201,9 @@ class BlinkCompletenessAnalyzer:
             "evaporative_load": evap["evaporative_load"],
             "recommended_break_interval_min": evap["recommended_break_interval_min"],
             "dews_iii_tier": evap["risk_tier"],
+            "hippus": hippus,
+            "hippus_confidence": hippus["hippus_confidence"] if hippus else "low",
+            "hippus_fatigue_index": hippus["hippus_fatigue_index"] if hippus else None,
         }
 
 
@@ -437,6 +451,7 @@ def record_ocular_sample(
     proximity_alert_cm: float = 40.0,
     timestamp: Optional[float] = None,
     publish: bool = True,
+    pupil_ratio: Optional[float] = None,
 ) -> dict:
     """Ingest one timestamped ocular observation and return/publish updated rolling metrics."""
     ts = float(timestamp) if timestamp is not None else time.monotonic()
@@ -444,7 +459,7 @@ def record_ocular_sample(
     if dist is None and iris_width_px is not None:
         dist = distance_cm_from_iris(float(iris_width_px), float(focal_length_px))
     _SHARED_ANALYZER.proximity_alert_cm = max(20.0, float(proximity_alert_cm))
-    event = _SHARED_ANALYZER.update(ts, float(ear), dist)
+    event = _SHARED_ANALYZER.update(ts, float(ear), dist, pupil_ratio=pupil_ratio)
     metrics = _SHARED_ANALYZER.metrics()
     if event:
         metrics["last_blink_event"] = event
@@ -558,12 +573,14 @@ class OcularCameraSession:
                     sample = self._estimate_from_cv2_frame(cv2_mod, frame, face_cascade, eye_cascade)
 
                 if sample is not None:
-                    ear, dist_or_iris = sample
+                    ear = sample[0]
+                    dist_or_iris = sample[1]
+                    pupil_r = sample[2] if len(sample) >= 3 else None
                     dist_cm = None
                     if dist_or_iris is not None:
                         dist_cm = distance_cm_from_iris(dist_or_iris, self.focal_length_px)
                     now_m = time.monotonic()
-                    self.analyzer.update(now_m, float(ear), dist_cm)
+                    self.analyzer.update(now_m, float(ear), dist_cm, pupil_ratio=pupil_r)
                     self._samples_processed += 1
                     self._latest_metrics = self.analyzer.metrics()
                     if (now_m - last_pub) >= 2.0:

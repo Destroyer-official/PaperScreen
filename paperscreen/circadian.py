@@ -562,6 +562,9 @@ def step_circadian_ode(
         bedtime_hour=int(round((dlmo_hour + 2.0) % 24)),
     )
     amber_reversal = bool(flux_norm > 0.0 and lw >= 0.65 and (k_mr + k_me) > k_rm)
+    amber_assist = bool(m_state >= 0.35 and proc_s >= 0.70 and ode_mel_blend > 0.0)
+    if amber_assist:
+        ode_mel_blend = max(ode_mel_blend, 0.55)
 
     return {
         "x": round(x, 4),
@@ -573,6 +576,7 @@ def step_circadian_ode(
         "process_s": round(proc_s, 4),
         "homeostatic_pressure_pct": round(proc_s * 100.0, 1),
         "amber_photoreversal_active": amber_reversal,
+        "amber_photoreversal_assist": amber_assist,
         "ode_phase_deg": round(phase_deg, 1),
         "dlmo_hour": round(dlmo_hour, 2),
         "melatonin_suppression_pct": round(mel_supp * 100.0, 1),
