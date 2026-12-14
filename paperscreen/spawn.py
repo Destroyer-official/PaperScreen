@@ -17,6 +17,8 @@ IS_WINDOWS = sys.platform == "win32"
 
 def start_detached(module_args: list) -> int:
     """Start daemon detached with correct working directory and module path. Returns pid, 0 on fail."""
+    if sys.platform != "win32":
+        return 0
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ)
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
@@ -59,7 +61,7 @@ DAEMON_MUTEX_NAME = "Local\\PaperScreenDaemonSingleInstanceMutex"
 
 def is_daemon_running() -> bool:
     """Check if the PaperScreen daemon is actually running via the OS Named Mutex."""
-    if not IS_WINDOWS:
+    if sys.platform != "win32" or not winlib.IS_WINDOWS:
         return False
     k32 = winlib.kernel32()
     SYNCHRONIZE = 0x00100000
@@ -71,7 +73,7 @@ def is_daemon_running() -> bool:
 
 
 def is_alive(pid: int) -> bool:
-    if not IS_WINDOWS or not pid or pid <= 0:
+    if sys.platform != "win32" or not winlib.IS_WINDOWS or not pid or pid <= 0:
         return False
     import ctypes
     from ctypes import wintypes

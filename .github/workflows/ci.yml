@@ -25,18 +25,49 @@ jobs:
       run: |
         python -m unittest discover -s tests -v
 
-    - name: Verify CLI interface
+    - name: Verify non-EXE pip install & CLI interface
       run: |
-        python -m paperscreen --help
-        python -m paperscreen matrix --preset warm_reading
-        python -m paperscreen matrix --preset paper --science bradford
-        python -m paperscreen matrix --preset paper --science cam16_hk --age 65
-        python -m paperscreen matrix --pareto
-        python -m paperscreen matrix --preset inverted_paper
-        python -m paperscreen circadian
-        python -m paperscreen ambient
-        python -m paperscreen glare
-        python -m paperscreen glare --2d
-        python -m paperscreen shader
-        python -m paperscreen ocular --demo
-        python -m paperscreen ocular --hippus
+        pip install --no-deps .
+        paperscreen --version
+        paperscreen matrix --preset warm_reading
+        paperscreen matrix --preset paper --science bradford
+        paperscreen matrix --preset paper --science cam16_hk --age 65
+        paperscreen matrix --pareto
+        paperscreen matrix --preset inverted_paper
+        paperscreen circadian
+        paperscreen ambient
+        paperscreen glare
+        paperscreen glare --2d
+        paperscreen shader
+        paperscreen ocular --demo
+        paperscreen ocular --hippus
+        paperscreen profile --export "$env:TEMP\ci_win.icm"
+        paperscreen status
+
+  cross-platform:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.13"]
+
+    steps:
+    - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@82c7e631bb3cdc910f68e0081d67478d79c6982d # v5.1.0
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install package without EXE & verify cross-platform core + CLI
+      run: |
+        python -m pip install --no-deps .
+        paperscreen --version
+        paperscreen matrix --pareto
+        paperscreen circadian
+        paperscreen ocular --demo
+        paperscreen ocular --hippus
+        paperscreen profile --export /tmp/ci_cross.icm
+        paperscreen monitors
+        paperscreen status
+        paperscreen doctor

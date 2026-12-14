@@ -7,7 +7,10 @@ Supports multi-monitor setups with identical display names.
 
 from __future__ import annotations
 
+import glob
+import os
 import subprocess
+import sys
 import threading
 import time
 from typing import List, Optional
@@ -35,7 +38,9 @@ class MonitorBrightness:
 # ---------------------------------------------------------------------------
 
 def _wmi_get_brightness() -> Optional[int]:
-    """Query internal laptop display brightness via WMI."""
+    """Query internal laptop display brightness via WMI (Windows only)."""
+    if not winlib.IS_WINDOWS:
+        return None
     try:
         cmd = [
             "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
@@ -51,7 +56,9 @@ def _wmi_get_brightness() -> Optional[int]:
 
 
 def _wmi_set_brightness(level: int) -> bool:
-    """Set internal laptop display brightness via WMI."""
+    """Set internal laptop display brightness via WMI (Windows only)."""
+    if not winlib.IS_WINDOWS:
+        return False
     level = max(0, min(100, int(level)))
     try:
         cmd = [
@@ -115,7 +122,7 @@ def list_monitors(include_vcp: bool = False) -> List[dict]:
     except PaperAPIError as exc:
         logger.warn(f"Failed to enumerate DDC monitors: {exc}")
 
-    # Check for internal laptop display independently
+    # Check for internal laptop display independently (Windows WMI or Linux /sys/class/backlight)
     wmi_val = _wmi_get_brightness()
     if wmi_val is not None:
         out.append({
@@ -125,6 +132,26 @@ def list_monitors(include_vcp: bool = False) -> List[dict]:
             "ddc": False,
             "method": "wmi",
         })
+    elif sys.platform.startswith("linux"):
+        for idx_l, bdir in enumerate(sorted(glob.glob("/sys/class/backlight/*")), start=1):
+            try:
+                max_p = os.path.join(bdir, "max_brightness")
+                cur_p = os.path.join(bdir, "actual_brightness")
+                if not os.path.isfile(cur_p):
+                    cur_p = os.path.join(bdir, "brightness")
+                with open(max_p, "r", encoding="utf-8") as fm, open(cur_p, "r", encoding="utf-8") as fc:
+                    mx = max(1, int(fm.read().strip()))
+                    cv = int(fc.read().strip())
+                pct = max(0, min(100, int(round((cv / float(mx)) * 100.0))))
+                out.append({
+                    "id": f"{os.path.basename(bdir)} #{idx_l}",
+                    "name": os.path.basename(bdir),
+                    "brightness": pct,
+                    "ddc": False,
+                    "method": "linux_sysfs",
+                })
+            except OSError:
+                continue
 
     return out
 

@@ -453,6 +453,12 @@ def autostart(enable: bool, disable: bool) -> int:
     if enable == disable:
         print("Specify exactly one of --enable / --disable", file=sys.stderr)
         return 2
+    if sys.platform != "win32":
+        print(
+            "autostart registry integration is Windows-only; on Linux/macOS add `paperscreen break --console` or ICC load to your user session.",
+            file=sys.stderr,
+        )
+        return 1
     import winreg
 
     RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -490,6 +496,29 @@ def autostart(enable: bool, disable: bool) -> int:
 def doctor(repair: bool = False) -> int:
     """Live diagnostics or state repair with guaranteed restore."""
     from . import winlib
+
+    if sys.platform != "win32":
+        print(f"== PaperScreen doctor ({sys.platform}) ==")
+        try:
+            icc = mhc2.build_paper_icc(preset_name=config.load().get("preset", "paper"))
+            print(f"[ok] Pure-Python color/ICC v4 engine ready ({len(icc)} B profile generated)")
+        except Exception as exc:
+            print(f"[FAIL] ICC engine: {exc}")
+            return 1
+        try:
+            cs = circadian.circadian_state()
+            print(f"[ok] Circadian math ready ({cs.get('target_kelvin')} K, {cs.get('solar_phase')})")
+        except Exception as exc:
+            print(f"[warn] Circadian check: {exc}")
+        try:
+            mons = backlight.list_monitors()
+            print(f"[info] Backlight sysfs interfaces detected: {len(mons)}")
+        except Exception:
+            pass
+        print("[info] Note: Live desktop OS color transforms (Magnification API / DX11) require Windows 10/11.")
+        print("[info] Cross-platform workflows: `matrix`, `circadian`, `ocular`, `profile --export`, `break`, `settings`.")
+        print("== done ==")
+        return 0
 
     if repair:
         print("== PaperScreen doctor (--repair) ==")

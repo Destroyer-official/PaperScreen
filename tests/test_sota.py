@@ -19,6 +19,7 @@ import io
 import json
 import math
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -1261,6 +1262,38 @@ class FrontierV2TracksTests(unittest.TestCase):
                 rc_h = cli.main(["ocular", "--hippus"])
             self.assertEqual(rc_p, 0)
             self.assertEqual(rc_h, 0)
+
+    def test_cross_platform_non_windows_graceful_fallbacks(self):
+        from paperscreen import cleartype, paper_engine, winlib
+
+        with patch.object(sys, "platform", "linux"), \
+             patch.object(winlib, "IS_WINDOWS", False), \
+             patch.object(config, "config_dir", return_value=self.tmpdir.name), \
+             patch.object(signals, "config_dir", return_value=self.tmpdir.name):
+            signals.clear()
+            self.assertEqual(cleartype.status()["mode"], "unsupported_platform")
+            ap = paper_engine.apply("paper")
+            self.assertEqual(ap["status"], "unsupported_platform")
+            st = paper_engine.status()
+            self.assertIsNone(st["matrix_is_identity"])
+            self.assertFalse(st["engine_active"])
+
+            # Linux CLI paths never crash with WinDLL AttributeError or winreg ImportError
+            buf = io.StringIO()
+            with patch("sys.stdout", buf), patch("sys.stderr", buf):
+                self.assertEqual(cli.main(["status"]), 0)
+                self.assertEqual(cli.main(["monitors"]), 0)
+                self.assertEqual(cli.main(["doctor"]), 0)
+                self.assertEqual(cli.main(["autostart", "--enable"]), 1)
+
+        # Real non-EXE config path resolution check for XDG & macOS
+        with patch.object(sys, "platform", "linux"), \
+             patch.dict(os.environ, {"XDG_CONFIG_HOME": "/tmp/xdg_cfg"}, clear=False):
+            got_lin = config.config_dir().replace("\\", "/")
+            self.assertEqual(got_lin, "/tmp/xdg_cfg/PaperScreen")
+        with patch.object(sys, "platform", "darwin"):
+            got_mac = config.config_dir().replace("\\", "/")
+            self.assertTrue(got_mac.endswith("Library/Application Support/PaperScreen"), got_mac)
 
 
 if __name__ == "__main__":

@@ -51,5 +51,8 @@ paperscreen-tray = "paperscreen.daemon:daemon_main"
 Homepage = "https://github.com/Destroyer-official/PaperScreen"
 Documentation = "https://github.com/Destroyer-official/PaperScreen#readme"
 
+[tool.setuptools.packages.find]
+include = ["paperscreen*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]

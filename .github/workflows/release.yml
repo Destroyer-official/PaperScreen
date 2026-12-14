@@ -34,6 +34,23 @@ jobs:
       run: |
         python build_exe.py
 
+    - name: Test built PaperScreen.exe
+      run: |
+        $exe = if (Test-Path dist/PaperScreen.exe) { ".\dist\PaperScreen.exe" } else { ".\dist\PaperScreen\PaperScreen.exe" }
+        & $exe --version
+        & $exe matrix --preset paper --science cam16_hk --age 65
+        & $exe matrix --pareto
+        & $exe circadian
+        & $exe ambient
+        & $exe glare
+        & $exe glare --2d
+        & $exe shader
+        & $exe ocular --demo
+        & $exe ocular --hippus
+        & $exe profile --export "$env:TEMP\ci_release_paper.icm"
+        & $exe status
+        & $exe doctor --repair
+
     - name: Generate and Verify SHA-256 Checksum
       run: |
         $exe = if (Test-Path dist/PaperScreen.exe) { "dist/PaperScreen.exe" } else { "dist/PaperScreen/PaperScreen.exe" }

@@ -13,6 +13,7 @@ Architecture (verified against Windows behavior):
 from __future__ import annotations
 
 import datetime
+import sys
 import time
 
 from . import backlight, breaks, circadian, cleartype, color_matrix, config, signals, spawn, winlib
@@ -24,6 +25,20 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
     """Activate paper mode by spawning the daemon. Returns status dict."""
     cfg = config.load()
     preset = preset or cfg["preset"]
+    if sys.platform != "win32":
+        return {
+            "preset": preset,
+            "status": "unsupported_platform",
+            "platform": sys.platform,
+            "matrix": None,
+            "backlight": None,
+            "smoothing": None,
+            "note": (
+                "Live desktop DWM Magnification & DirectX 11 overlay require Windows 10/11. "
+                "On Linux/macOS use `paperscreen profile --export paper.icm` for system ICC display LUTs, "
+                "`paperscreen settings` for Studio metrology, or `paperscreen matrix/circadian/ocular/break`."
+            ),
+        }
     if preset == "auto":
         preset = "auto"  # daemon resolves day/night matrices dynamically
 
@@ -50,7 +65,6 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
             status="starting",
             applied_at=datetime.datetime.now().isoformat(timespec="seconds"),
         )
-        import sys
         target_args = ["daemon"] if getattr(sys, "frozen", False) else ["paperscreen.daemon"]
         pid = spawn.start_detached(target_args)
         if pid:
@@ -106,6 +120,9 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
 def release(reason: str = "manual") -> dict:
     """Deactivate paper mode: flag off; daemon reverts matrix and exits.
     Backlight + smoothing restored here (they're process-independent)."""
+    if sys.platform != "win32":
+        signals.update(active=False, pid=None, status="stopped")
+        return {"reason": reason, "status": "stopped", "matrix": "non-windows no-op", "backlight": None, "smoothing": None}
     cfg = config.load()
     report: dict = {"reason": reason, "matrix": None, "backlight": None, "smoothing": None}
 
@@ -161,6 +178,8 @@ def status() -> dict:
     identity = color_matrix.identity()
     if daemon_running:
         is_identity = False
+    elif sys.platform != "win32":
+        is_identity = None
     else:
         try:
             current = winlib.mag_get_color_effect()

@@ -60,12 +60,15 @@ pip install git+https://github.com/Destroyer-official/PaperScreen.git
 paperscreen on
 ```
 
-### Option C — Run Directly from Source
+### Option C — Run Without EXE (Source, Windows `pip`, Linux & macOS)
 ```powershell
 git clone https://github.com/Destroyer-official/PaperScreen.git
 cd PaperScreen
-python -m paperscreen on
+python -m paperscreen on        # Windows (without building .exe)
 ```
+On **Linux & macOS** (Python 3.11+ source or `pip install`):
+- **Runs natively everywhere (0 dependencies)**: Perceptual colorimetry (`matrix`, `--pareto`), CIE 203 age modeling, pure-Python **ICC v4 profile export** (`paperscreen profile --export paper.icm` for Linux `colord`/`dispwin -I` or macOS ColorSync), circadian solar & RK4 ODE (`circadian`), Pattern Glare FFT math, contactless ocular bio-metrics & hippus (`ocular --demo`, `ocular --hippus`), DEWS III break scheduler (`break --console`), XDG/macOS config (`~/.config/PaperScreen` / `~/Library/Application Support/PaperScreen`), and Linux `/sys/class/backlight` reading (`monitors`).
+- **Windows-only live OS drivers**: OS-wide DWM `MagSetFullscreenColorEffect`, DX11 HLSL overlay, DDC/WMI write control, ClearType API, and WinRT ALS require Windows 10/11 (on non-Windows systems, `on`, `doctor`, and `status` degrade cleanly without crashing).
 
 *(Replace `paperscreen` with `.\PaperScreen.exe` or `python -m paperscreen` in any command below depending on your install method.)*
 
@@ -355,14 +358,20 @@ So when hardware dimming below `pwm_floor` would drop into sub-kilohertz PWM fli
 python -W default -m pytest -v
 python -m unittest discover -s tests
 
+# Test non-EXE package install
+pip install --no-deps .
+paperscreen --version
+
 # Check Python 3.11 AST compatibility across all modules
 python -c "import ast, glob; [ast.parse(open(p, encoding='utf-8').read(), filename=p, feature_version=(3, 11)) for p in glob.glob('paperscreen/*.py') + glob.glob('tests/*.py') + ['build_exe.py']]"
 
-# Build single-file PaperScreen.exe (PyInstaller required only for packaging)
+# Build & smoke-test single-file PaperScreen.exe before releasing (enforced in release.yml)
 python build_exe.py
+.\dist\PaperScreen.exe --version
+.\dist\PaperScreen.exe doctor --repair
 ```
 
-*142 automated tests covering colorimetry/APCA/CIE 203/CAM16 H-K metrology & 3-primary Pareto optimization, 1D & 2D anisotropic `1/f` Pattern Glare FFT & ON/OFF polarity, tristable melanopsin & Skeldon–Dijk Process S + FJK99/Komal circadian ODE, DirectX 11 HLSL shaders (YUV Tikhonov VCD, steerable notch, ON-boost, Bayer dither & DXGI overlay), SNR-gated hippus & DEWS III break adaptation, IEEE 1789 TLM profiling, Win32 struct layouts, DDC/WMI offsets, ICC/MHC2 generation, CLI flags, daemon lifecycle, and Parchment Studio GUI interactions.*
+*143 automated tests covering colorimetry/APCA/CIE 203/CAM16 H-K metrology & 3-primary Pareto optimization, 1D & 2D anisotropic `1/f` Pattern Glare FFT & ON/OFF polarity, tristable melanopsin & Skeldon–Dijk Process S + FJK99/Komal circadian ODE, DirectX 11 HLSL shaders (YUV Tikhonov VCD, steerable notch, ON-boost, Bayer dither & DXGI overlay), SNR-gated hippus & DEWS III break adaptation, IEEE 1789 TLM profiling, cross-platform non-Windows fallbacks, Win32 struct layouts, DDC/WMI offsets, ICC/MHC2 generation, CLI flags, daemon lifecycle, and Parchment Studio GUI interactions.*
 
 ---
 

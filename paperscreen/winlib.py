@@ -100,8 +100,14 @@ _shell32: Optional[ctypes.WinDLL] = None
 _dwmapi: Optional[ctypes.WinDLL] = None
 
 
+def _require_windows(api_name: str = "Win32 API") -> None:
+    if not IS_WINDOWS or not hasattr(ctypes, "WinDLL"):
+        raise PaperAPIError(f"{api_name} is only available on Windows")
+
+
 def kernel32() -> ctypes.WinDLL:
     global _kernel32
+    _require_windows("kernel32")
     if _kernel32 is None:
         _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -133,6 +139,7 @@ def kernel32() -> ctypes.WinDLL:
 
 def user32() -> ctypes.WinDLL:
     global _user32
+    _require_windows("user32")
     if _user32 is None:
         _user32 = ctypes.WinDLL("user32", use_last_error=True)
         _user32.GetDC.argtypes = [wintypes.HWND]
@@ -184,6 +191,7 @@ def user32() -> ctypes.WinDLL:
 
 def gdi32() -> ctypes.WinDLL:
     global _gdi32
+    _require_windows("gdi32")
     if _gdi32 is None:
         _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
@@ -205,6 +213,7 @@ def gdi32() -> ctypes.WinDLL:
 
 def dxva2() -> ctypes.WinDLL:
     global _dxva2
+    _require_windows("dxva2")
     if _dxva2 is None:
         _dxva2 = ctypes.WinDLL("dxva2", use_last_error=True)
     return _dxva2
@@ -212,6 +221,7 @@ def dxva2() -> ctypes.WinDLL:
 
 def magnification() -> ctypes.WinDLL:
     global _mag
+    _require_windows("Magnification")
     if _mag is None:
         _mag = ctypes.WinDLL("Magnification", use_last_error=True)
     return _mag
@@ -219,6 +229,7 @@ def magnification() -> ctypes.WinDLL:
 
 def shell32() -> ctypes.WinDLL:
     global _shell32
+    _require_windows("shell32")
     if _shell32 is None:
         _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     return _shell32
@@ -226,6 +237,7 @@ def shell32() -> ctypes.WinDLL:
 
 def dwmapi() -> ctypes.WinDLL:
     global _dwmapi
+    _require_windows("dwmapi")
     if _dwmapi is None:
         _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
     return _dwmapi
@@ -312,6 +324,7 @@ MONITOR_DEFAULTTONEAREST = 2
 
 def enum_monitor_handles() -> List[Tuple[wintypes.HMONITOR, wintypes.HDC, wintypes.LPRECT]]:
     """Return list of (hMonitor, hdcMonitor, lprect) for all monitors."""
+    _require_windows("EnumDisplayMonitors")
     result: List[Tuple[wintypes.HMONITOR, wintypes.HDC, wintypes.LPRECT]] = []
     EnumProc = ctypes.WINFUNCTYPE(
         wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, wintypes.LPRECT, wintypes.LPARAM
@@ -538,6 +551,9 @@ SPIF_SENDCHANGE = 0x0002
 
 def get_tick_count_64() -> int:
     """Safe 64-bit millisecond counter that does not wrap after 49.7 days."""
+    if not IS_WINDOWS or not hasattr(ctypes, "windll"):
+        import time
+        return int(time.monotonic() * 1000.0)
     k32 = ctypes.windll.kernel32
     try:
         k32.GetTickCount64.restype = ctypes.c_ulonglong
@@ -548,6 +564,8 @@ def get_tick_count_64() -> int:
 
 def get_font_smoothing_type() -> Optional[int]:
     """Return FE_FONTSMOOTHING* value or None if the call fails."""
+    if not IS_WINDOWS:
+        return None
     val = wintypes.UINT()
     ok = user32().SystemParametersInfoW(
         SPI_GETFONTSMOOTHINGTYPE, 0, ctypes.byref(val), 0

@@ -16,6 +16,8 @@ _saved_state: list = []
 
 def enable_grayscale_smoothing() -> dict:
     """Switch to standard (grayscale) font smoothing. Reversible across processes."""
+    if not winlib.IS_WINDOWS:
+        return {"ok": False, "reason": "ClearType font smoothing requires Windows"}
     current = winlib.get_font_smoothing_type()
     if current is None:
         return {"ok": False, "reason": "SPI_GETFONTSMOOTHINGTYPE failed"}
@@ -42,6 +44,8 @@ def enable_grayscale_smoothing() -> dict:
 
 def restore_previous() -> dict:
     """Restore the smoothing mode saved by enable_grayscale_smoothing()."""
+    if not winlib.IS_WINDOWS:
+        return {"ok": True, "changed": False}
     j = signals.load()
     prev = j.get("cleartype_previous")
     if prev is None and _saved_state:
@@ -60,6 +64,8 @@ def restore_previous() -> dict:
 
 
 def status() -> dict:
+    if not winlib.IS_WINDOWS:
+        return {"ok": False, "mode": "unsupported_platform"}
     v = winlib.get_font_smoothing_type()
     if v is None:
         return {"ok": False}
