@@ -110,6 +110,7 @@ class SettingsWindow:
         self.monitor_offset_vars: dict[str, tk.IntVar] = {}
 
         self._init_vars()
+        self._build_window_icon()
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         try:
@@ -357,6 +358,30 @@ class SettingsWindow:
         btn_reset.pack(side="right", padx=6)
 
         self._refresh_status_header()
+
+    def _build_window_icon(self):
+        """Create a crisp in-memory parchment paper sheet window icon (zero asset files)."""
+        try:
+            img = tk.PhotoImage(master=self.root, width=24, height=24)
+            rows = []
+            for y in range(24):
+                row = []
+                for x in range(24):
+                    if 3 <= x <= 20 and 2 <= y <= 21:
+                        if x in (3, 20) or y in (2, 21):
+                            row.append("#6E4726")
+                        elif y in (6, 10, 14, 18) and 6 <= x <= 17:
+                            row.append("#B8A58F")
+                        else:
+                            row.append("#F3EBDD")
+                    else:
+                        row.append("#EAE2D3")
+                rows.append("{" + " ".join(row) + "}")
+            img.put(" ".join(rows))
+            self._icon_img = img
+            self.root.iconphoto(False, self._icon_img)
+        except Exception:
+            self._icon_img = None
 
     def _section_card(self, parent, title: str, padx: int = 12, pady: int = 10) -> tk.Frame:
         outer = tk.Frame(
@@ -1072,8 +1097,11 @@ class SettingsWindow:
             elif var_h is self.var_end_hour:
                 tk.Label(sub_hours, text="Bedtime:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
         tk.Label(sub_hours, text="Lat / Lon:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
-        tk.Entry(sub_hours, textvariable=self.var_lat, width=7, bg=self.card_color, relief="solid", bd=1).pack(side="left", padx=3)
-        tk.Entry(sub_hours, textvariable=self.var_lon, width=7, bg=self.card_color, relief="solid", bd=1).pack(side="left", padx=3)
+        for geo_var in (self.var_lat, self.var_lon):
+            e_geo = tk.Entry(sub_hours, textvariable=geo_var, width=7, bg=self.card_color, relief="solid", bd=1)
+            e_geo.pack(side="left", padx=3)
+            e_geo.bind("<FocusOut>", lambda _e: self._draw_circadian_curve())
+            e_geo.bind("<Return>", lambda _e: self._draw_circadian_curve())
 
         self.circadian_canvas = tk.Canvas(
             bri_card, height=84, bg=self.card_color,
@@ -1183,6 +1211,13 @@ class SettingsWindow:
             sim_cfg["bedtime_hour"] = int(self.var_bedtime.get())
             sim_cfg["melanopic_guard"] = bool(self.var_mel_guard.get())
             sim_cfg["circadian_model"] = str(self.var_circadian_model.get())
+            try:
+                lat_s = self.var_lat.get().strip()
+                lon_s = self.var_lon.get().strip()
+                sim_cfg["latitude"] = float(lat_s) if lat_s else None
+                sim_cfg["longitude"] = float(lon_s) if lon_s else None
+            except ValueError:
+                pass
 
             today = datetime.date.today()
             pts = []
@@ -1806,8 +1841,9 @@ class SettingsWindow:
             target_bri = circadian.circadian_state(cfg=cfg)["target_backlight"]
         else:
             target_bri = cfg["backlight_night"] if config.is_night() else cfg["backlight_day"]
+        hw_bri, _ = backlight.resolve_pwm_safe_split(target_bri, cfg.get("monitor_pwm_safe_floor", 20))
         try:
-            backlight.set_brightness(target_bri, offsets=cfg.get("monitor_offsets"))
+            backlight.set_brightness(hw_bri, offsets=cfg.get("monitor_offsets"))
         except Exception:
             pass
 
@@ -1835,8 +1871,10 @@ class SettingsWindow:
             self._sync_vars_from_cfg()
             self._update_all_slider_labels()
             self._user_adjusting = True
+            self._refresh_preset_chips()
             self._update_ergonomics_card()
             self._draw_circadian_curve()
+            self._refresh_status_header()
             self._schedule_live_preview()
 
 

@@ -8,6 +8,7 @@ import os
 import sys
 
 from . import (
+    __version__,
     ambient,
     backlight,
     breaks,
@@ -44,6 +45,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="paperscreen",
         description="Make your monitor behave like paper (Windows).",
+    )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"PaperScreen {__version__}",
     )
     parser.add_argument(
         "-v", "--verbose", "--debug",

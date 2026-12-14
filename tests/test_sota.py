@@ -1065,6 +1065,7 @@ class Phase2Through4ClosedLoopTests(unittest.TestCase):
             root.withdraw()
             app = settings_gui.SettingsWindow(root)
             try:
+                self.assertIsNotNone(getattr(app, "_icon_img", None))
                 app.select_preset("auto")
                 m_auto = app._compute_current_matrix()
                 self.assertEqual(len(m_auto), 5)
@@ -1072,6 +1073,9 @@ class Phase2Through4ClosedLoopTests(unittest.TestCase):
                 app._refresh_preset_chips()
                 paper_chip = next(ch for pk, ch in app._preset_chips if pk == "paper")
                 self.assertTrue(paper_chip.cget("bg").startswith("#"))
+                app.var_lat.set("40.71")
+                app.var_lon.set("-74.01")
+                app._draw_circadian_curve()
             finally:
                 app.destroy()
                 del app
@@ -1079,6 +1083,10 @@ class Phase2Through4ClosedLoopTests(unittest.TestCase):
                 root.destroy()
                 del root
                 gc.collect()
+
+            with self.assertRaises(SystemExit) as ctx_v:
+                cli.main(["--version"])
+            self.assertEqual(ctx_v.exception.code, 0)
 
 
 if __name__ == "__main__":
