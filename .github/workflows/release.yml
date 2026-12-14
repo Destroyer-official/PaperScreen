@@ -62,7 +62,7 @@ jobs:
         if (-not $line.StartsWith($hash.Hash.ToLower())) { throw "Checksum verification mismatch" }
 
     - name: Generate build provenance attestation
-      uses: actions/attest-build-provenance@c074443f1ecf4024c9355490e854ec98fdd50f02 # v2.2.3
+      uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
       with:
         subject-path: 'dist/PaperScreen.exe'
 
