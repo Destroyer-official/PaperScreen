@@ -1,12 +1,12 @@
 # PaperScreen
 
-A zero-dependency Windows display comfort, computational optics, circadian photobiology, and paper-reading engine.
+A zero-dependency cross-platform display comfort, computational optics, circadian photobiology, and paper-reading engine for **Windows, macOS, Linux, and POSIX systems**.
 
 [![CI](https://github.com/Destroyer-official/PaperScreen/actions/workflows/ci.yml/badge.svg)](https://github.com/Destroyer-official/PaperScreen/actions)
 [![Release](https://img.shields.io/github/v/release/Destroyer-official/PaperScreen?include_prereleases&color=blue)](https://github.com/Destroyer-official/PaperScreen/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.11+](https://img.shields.io/badge/python-3.11+-brightgreen.svg)](https://www.python.org/)
-[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
+[![Platforms: Windows | macOS | Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6.svg)](#platform-setup--user-guides-windows-macos-linux--other-systems)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20runtime%20pkgs-success.svg)](#installation)
 
 ---
@@ -15,10 +15,15 @@ A zero-dependency Windows display comfort, computational optics, circadian photo
 
 1. [Overview & Evidence Base](#overview--evidence-base)
 2. [Installation](#installation)
-3. [User Guide: Beginner (Zero-Config Daily Comfort)](#user-guide-beginner-zero-config-daily-comfort)
-4. [User Guide: Intermediate (Parchment Studio GUI Calibration)](#user-guide-intermediate-parchment-studio-gui-calibration)
-5. [User Guide: Expert (CLI Automation, Shaders, Ocular Bio-Metrics & Multi-Monitor)](#user-guide-expert-cli-automation-shaders-ocular-bio-metrics--multi-monitor)
-6. [Complete Mathematical Models & Algorithms](#complete-mathematical-models--algorithms)
+3. [Platform Setup & User Guides (Windows, macOS, Linux & Other Systems)](#platform-setup--user-guides-windows-macos-linux--other-systems)
+   - [Windows 10 & Windows 11](#windows-10--windows-11-full-stack-exe-or-python)
+   - [macOS (Apple Silicon & Intel)](#macos-darwin--apple-silicon--intel)
+   - [Linux (X11 & Wayland)](#linux-x11--wayland--ubuntu--debian--fedora--arch)
+   - [Other Systems (BSD, WSL, ChromeOS & Headless POSIX)](#other-systems-bsd-wsl-chromeos-crostini--headless-posix)
+4. [User Guide: Beginner (Zero-Config Daily Comfort)](#user-guide-beginner-zero-config-daily-comfort)
+5. [User Guide: Intermediate (Parchment Studio GUI Calibration)](#user-guide-intermediate-parchment-studio-gui-calibration)
+6. [User Guide: Expert (CLI Automation, Shaders, Ocular Bio-Metrics & Multi-Monitor)](#user-guide-expert-cli-automation-shaders-ocular-bio-metrics--multi-monitor)
+7. [Complete Mathematical Models & Algorithms](#complete-mathematical-models--algorithms)
    - [6.1 5x5 Color Transform, Bradford CAT & CIECAM16 H-K Lightness](#61-5x5-color-transform-bradford-cat--ciecam16-h-k-lightness)
    - [6.2 Perceptual Contrast (W3C APCA & WCAG 2.x)](#62-perceptual-contrast-w3c-apca--wcag-2x)
    - [6.3 CIE S 026 mDER, CIE 203 Observer Age, Ocular mEDI & 3-Primary Pareto Solver](#63-cie-s-026-mder-cie-203-observer-age-ocular-medi--3-primary-pareto-solver)
@@ -27,8 +32,8 @@ A zero-dependency Windows display comfort, computational optics, circadian photo
    - [6.6 DirectX 11 HLSL Spatial Pipeline & YUV-Luma Tikhonov Pre-Compensation](#66-directx-11-hlsl-spatial-pipeline--yuv-luma-tikhonov-pre-compensation)
    - [6.7 Contactless Ocular Bio-Metrics, Pupillary Hippus & TFOS DEWS III Break Adapter](#67-contactless-ocular-bio-metrics-pupillary-hippus--tfos-dews-iii-break-adapter)
    - [6.8 IEEE 1789 / CIE TLM Hardware Flicker Floor Splitting](#68-ieee-1789--cie-tlm-hardware-flicker-floor-splitting)
-7. [Architecture, Hardware Compatibility & Troubleshooting](#architecture-hardware-compatibility--troubleshooting)
-8. [Building & Testing](#building--testing)
+8. [Architecture, Hardware Compatibility & Troubleshooting](#architecture-hardware-compatibility--troubleshooting)
+9. [Building & Testing](#building--testing)
 
 ---
 
@@ -72,6 +77,117 @@ Platform capability matrix via **`os_display.py`**:
 - **Linux (`X11` / `Wayland`)**: Native **X11 RandR 256-entry 16-bit CRTC gamma LUTs (`libXrandr.so.2`)**, automatic `xrandr --gamma/--brightness` fallback, Wayland (`hyprsunset` / `gammastep`) or pure-Python ICC v4 export (`profile --export`), `/sys/class/backlight/*` laptop brightness read/write, `notify-send` break reminders, XDG config (`~/.config/PaperScreen`), and POSIX background daemon (`daemon.pid`).
 
 *(Replace `paperscreen` with `.\PaperScreen.exe` or `python -m paperscreen` in any command below depending on your install method.)*
+
+---
+
+## Platform Setup & User Guides (Windows, macOS, Linux & Other Systems)
+
+Choose the section matching your operating system for installation notes, native display transform backends, hardware brightness setup, and login autostart.
+
+### Windows 10 & Windows 11 (Full Stack: EXE or Python)
+
+1. **Install & Run**:
+   - **Standalone EXE**: Download `PaperScreen.exe` and run `.\PaperScreen.exe on`.
+   - **Without EXE**: `pip install git+https://github.com/Destroyer-official/PaperScreen.git` then `paperscreen on` (or `python -m paperscreen on` from source).
+2. **Display & Hardware Controls**:
+   - **Color Transform**: Uses Windows `Magnification.dll` (`MagSetFullscreenColorEffect`) by default for 5x5 matrices, or opt-in DirectX 11 spatial shaders (`paperscreen config --set shader_compositor=true`) for YUV-luma VCD sharpening, blue LCA defocus, steerable 3 cpd notch filtering, ON-pathway glyph lift, and static Bayer dithering.
+   - **Monitor Brightness**: External monitors require **DDC/CI** enabled in the monitor OSD (`paperscreen monitors --vcp`); internal laptops use WMI automatically.
+   - **HDR / Wide Color Gamut (WCG)**: Avoid stacking **Windows Night Light** (`Settings -> System -> Display -> Night light` off). Under active HDR, apply Windows 11 GPU calibration: `paperscreen profile --apply --target 0 --hdr`.
+3. **Daily Shortcuts & Autostart**:
+   - System Tray icon + Global Hotkeys (`Ctrl+Alt+P` toggle, `Ctrl+Alt+N` cycle preset).
+   - Enable login startup cleanly: `paperscreen autostart --enable`.
+   - Config & Logs location: `%APPDATA%\PaperScreen\config.json` and `state.json`.
+   - Emergency restore: `paperscreen doctor --repair`.
+
+---
+
+### macOS (`darwin` — Apple Silicon & Intel)
+
+1. **Install (Python 3.11+)**:
+   ```bash
+   python3 -m pip install git+https://github.com/Destroyer-official/PaperScreen.git
+   # Or run from source:
+   python3 -m paperscreen on
+   ```
+   *(If using Homebrew Python and Studio GUI `paperscreen settings`, install Tk if omitted: `brew install python-tk`.)*
+2. **Live Display & ColorSync Behavior**:
+   - **CoreGraphics LUTs**: `paperscreen on`, `cycle`, `toggle`, and Studio GUI sliders write 256-entry RGB transfer tables directly to every active display via `CoreGraphics` (`CGSetDisplayTransferByTable`), preserving parchment ceiling, warm CCT, charcoal floor lift, and `inverted_paper` polarity!
+   - **Instant Restore**: `paperscreen off` or `paperscreen doctor --repair` restores Apple's exact ColorSync profiles (`CGDisplayRestoreColorSyncSettings`).
+   - **Static ColorSync `.icm` Export**: Generate an ICC v4 profile to load inside **System Settings -> Displays -> Color Profile**:
+     ```bash
+     paperscreen profile --preset warm_reading --export ~/Library/ColorSync/Profiles/PaperScreen.icm
+     ```
+   - **Note on macOS Night Shift / True Tone**: Turn off Night Shift / f.lux while running PaperScreen so LUT transforms do not double-stack.
+3. **Break Notifications & Config Path**:
+   - 20-20-20 + blink reminders dispatch natively via AppleScript (`osascript`).
+   - Config lives at `~/Library/Application Support/PaperScreen/config.json`.
+4. **Optional Login Autostart (`launchd`)**:
+   Save to `~/Library/LaunchAgents/io.paperscreen.daemon.plist` and load with `launchctl load ~/Library/LaunchAgents/io.paperscreen.daemon.plist`:
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0"><dict>
+     <key>Label</key><string>io.paperscreen.daemon</string>
+     <key>ProgramArguments</key><array><string>/usr/bin/env</string><string>paperscreen</string><string>daemon</string></array>
+     <key>RunAtLoad</key><true/>
+   </dict></plist>
+   ```
+
+---
+
+### Linux (`X11` & `Wayland` — Ubuntu / Debian / Fedora / Arch)
+
+1. **Install (Zero External `pip` Dependencies)**:
+   ```bash
+   python3 -m pip install --no-deps git+https://github.com/Destroyer-official/PaperScreen.git
+   ```
+   Optional OS packages only if your minimal distro omits them:
+   - Ubuntu / Debian: `sudo apt install python3-tk libnotify-bin x11-xserver-utils` *(for Studio GUI, desktop break toasts, and `xrandr` fallback)*
+   - Fedora: `sudo dnf install python3-tkinter libnotify xrandr`
+   - Arch: `sudo pacman -S tk libnotify xorg-xrandr`
+2. **X11 (`DISPLAY` set — Xorg / Xwayland)**:
+   - Run `paperscreen on` or `paperscreen settings` directly!
+   - PaperScreen loads `libXrandr.so.2` via `ctypes` and pushes 256-entry 16-bit RGB CRTC gamma LUTs (`XRRSetCrtcGamma`), supporting **all presets including `inverted_paper`, circadian `auto` curves, and live Studio slider preview**. If `libXrandr.so.2` is missing, it falls back cleanly to `xrandr --output ... --gamma R:G:B --brightness L`.
+3. **Wayland (`WAYLAND_DISPLAY` set — Hyprland / Sway / GNOME / KDE)**:
+   - **Hyprland / wlroots (`hyprsunset` or `gammastep`)**: `paperscreen on` updates live screen warmth automatically when `hyprctl` (`hyprsunset`) or `gammastep` is available.
+   - **GNOME / KDE / Pure Wayland ICC Workflow**: Wayland restricts raw global gamma tables from unprivileged apps; generate a standard ICC v4 profile and load it cleanly via `colormgr` / GNOME Settings -> Color / KDE Display Color Profile / `dispwin`:
+     ```bash
+     paperscreen matrix --pareto
+     paperscreen profile --preset warm_reading --export ~/.local/share/icc/paperscreen.icm
+     ```
+4. **Laptop Backlight (`/sys/class/backlight/*`) Permissions**:
+   - Reading backlight via `paperscreen monitors` works immediately. To let `paperscreen on`/`off` adjust internal laptop backlight without `sudo`, add a standard `video` group rule (e.g., `sudo usermod -aG video $USER` + udev rule `/etc/udev/rules.d/90-backlight.rules`).
+5. **Break Toasts, XDG Config & `systemd --user` Autostart**:
+   - Config follows XDG: `~/.config/PaperScreen/config.json`.
+   - Break notifications fire natively via `notify-send`.
+   - Enable login startup (`~/.config/systemd/user/paperscreen.service`):
+     ```ini
+     [Unit]
+     Description=PaperScreen Paper Display Comfort Daemon
+     After=graphical-session.target
+
+     [Service]
+     ExecStart=%h/.local/bin/paperscreen daemon
+     Restart=on-failure
+
+     [Install]
+     WantedBy=default.target
+     ```
+     Then run `systemctl --user enable --now paperscreen.service`.
+   - Restore neutral display anytime: `paperscreen off` or `paperscreen doctor --repair`.
+
+---
+
+### Other Systems (BSD, WSL, ChromeOS Crostini & Headless POSIX)
+
+On FreeBSD/OpenBSD, Windows Subsystem for Linux (WSL), ChromeOS Linux containers (Crostini), or headless SSH/CI hosts without a native display compositor:
+- All **computational vision-science & ergonomic workflows** work natively with zero dependencies (`XDG` config in `~/.config/PaperScreen`):
+  - **Calibration & Metrology**: `paperscreen matrix --preset paper --science cam16_hk --age 65`, `paperscreen matrix --pareto`
+  - **Circadian Modeling**: `paperscreen circadian` (NOAA solar + FJK99/Komal + tristable melanopsin + Process S)
+  - **Ocular Bio-Metrics**: `paperscreen ocular --demo`, `paperscreen ocular --hippus`
+  - **ICC v4 Profile Export**: `paperscreen profile --export ./paper_4000k.icm` (copy `.icm` to any host monitor color manager)
+  - **Headless 20-20-20 Break Coach**: `paperscreen break --console --interval 20 --duration 20`
+- Running `paperscreen doctor` or `paperscreen status` detects `"headless_or_icc_only"` / `"unsupported"` cleanly without crashing.
 
 ---
 
