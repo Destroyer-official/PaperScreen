@@ -13,7 +13,8 @@ CONFIG_NAME = "config.json"
 
 DEFAULTS = {
     "preset": "paper",            # paper | sepia | eink | eink_warm | warm_reading | amber_candle | nightpaper | inverted_paper | custom | auto | off
-    "color_science": "classic",   # classic | bradford (CIE 1931 Bradford Chromatic Adaptation)
+    "color_science": "classic",   # classic | bradford | cam16_hk (CIE 1931 Bradford or CIECAM16 H-K)
+    "observer_age": 32,           # observer age 5..100 for CIE 203 / Pokorny lens transmittance mEDI scaling
     "kelvin": 4400,
     "desaturation": 0.65,
     "black_floor": 0.10,
@@ -44,7 +45,12 @@ DEFAULTS = {
     "screen_diagonal_in": 24.0,     # monitor diagonal inches for ocular irradiance modeling
     "hardware_rgb_gain": False,     # opt-in DDC/CI VCP 0x16/0x18/0x1A hardware monitor RGB gain warmth
     "content_adaptive_dimming": False,  # opt-in GDI desktop APL glare guard for bright white pages
+    "pattern_glare_guard": False,   # opt-in Wilkins 1-4 cpd stripe glare spectral monitor & soft contrast trim
+    "lca_blue_defocus": False,      # opt-in Swiatczak-Schaeffel Red-in-Focus blue LCA blur in GPU shader mode
+    "smart_document_dark": False,   # opt-in ON/OFF local bright-document dark inversion in GPU shader mode
+    "circadian_model": "classic",   # classic | dynamical (FJK99 + Komal Nature 2026 ipRGC daytime gate ODE)
     "ambient_auto_brightness": False,  # opt-in Windows ALS ambient lux brightness matching
+    "monitor_pwm_safe_floor": 20,   # minimum hardware backlight % before delegating dimming to PWM-free matrix
     "monitor_offsets": {},          # per-monitor brightness offsets -50..+50 keyed by "<Name> #<N>"
     "latitude": None,               # optional GPS latitude (e.g. 40.71)
     "longitude": None,              # optional GPS longitude (e.g. -74.00)
@@ -128,7 +134,8 @@ def _validate(cfg: dict) -> dict:
     p_str = str(out.get("preset", "paper"))
     out["preset"] = p_str if p_str in VALID_PRESETS else "paper"
     cs_str = str(out.get("color_science", "classic")).strip().lower()
-    out["color_science"] = cs_str if cs_str in ("classic", "bradford") else "classic"
+    out["color_science"] = cs_str if cs_str in ("classic", "bradford", "cam16_hk") else "classic"
+    out["observer_age"] = _safe_int(out.get("observer_age"), DEFAULTS["observer_age"], 5, 100)
     out["kelvin"] = _safe_int(out.get("kelvin"), DEFAULTS["kelvin"], 1000, 15000)
     out["desaturation"] = _safe_float(out.get("desaturation"), DEFAULTS["desaturation"], 0.0, 1.0)
     out["black_floor"] = _safe_float(out.get("black_floor"), DEFAULTS["black_floor"], 0.0, 0.5)
@@ -170,7 +177,13 @@ def _validate(cfg: dict) -> dict:
     out["screen_diagonal_in"] = _safe_float(out.get("screen_diagonal_in"), DEFAULTS["screen_diagonal_in"], 10.0, 65.0)
     out["hardware_rgb_gain"] = _safe_bool(out.get("hardware_rgb_gain"), DEFAULTS["hardware_rgb_gain"])
     out["content_adaptive_dimming"] = _safe_bool(out.get("content_adaptive_dimming"), DEFAULTS["content_adaptive_dimming"])
+    out["pattern_glare_guard"] = _safe_bool(out.get("pattern_glare_guard"), DEFAULTS["pattern_glare_guard"])
+    out["lca_blue_defocus"] = _safe_bool(out.get("lca_blue_defocus"), DEFAULTS["lca_blue_defocus"])
+    out["smart_document_dark"] = _safe_bool(out.get("smart_document_dark"), DEFAULTS["smart_document_dark"])
+    cm_str = str(out.get("circadian_model", "classic")).strip().lower()
+    out["circadian_model"] = cm_str if cm_str in ("classic", "dynamical") else "classic"
     out["ambient_auto_brightness"] = _safe_bool(out.get("ambient_auto_brightness"), DEFAULTS["ambient_auto_brightness"])
+    out["monitor_pwm_safe_floor"] = _safe_int(out.get("monitor_pwm_safe_floor"), DEFAULTS["monitor_pwm_safe_floor"], 0, 80)
     raw_offsets = out.get("monitor_offsets")
     clean_offsets = {}
     if isinstance(raw_offsets, dict):

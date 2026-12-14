@@ -80,13 +80,21 @@ def main(argv=None) -> int:
     )
     p_matrix.add_argument(
         "--science",
-        choices=["classic", "bradford"],
+        choices=["classic", "bradford", "cam16_hk"],
         default=None,
-        help="white-point adaptation model (classic or CIE 1931 Bradford CAT)",
+        help="white-point adaptation model (classic, Bradford CAT, or CIECAM16 H-K)",
+    )
+    p_matrix.add_argument(
+        "--age",
+        type=int,
+        default=None,
+        help="observer age (5..100) for CIE 203 / Pokorny lens transmittance mEDI scaling",
     )
 
     sub.add_parser("circadian", help="show NOAA solar elevation, twilight phase, and circadian targets")
     sub.add_parser("ambient", help="read Windows Ambient Light Sensor (lux) and brightness recommendation")
+    sub.add_parser("glare", help="measure desktop Wilkins 1-4 cpd Pattern Glare spatial spectrum")
+    sub.add_parser("shader", help="compile & verify Windows DirectX 11 HLSL spatial filter pipeline")
 
     p_prof = sub.add_parser("profile", help="Windows 11 GPU MHC2 ICC profile engine (per-monitor / HDR-ready)")
     p_prof.add_argument("--preset", choices=["paper", "sepia", "warm_reading", "eink", "eink_warm", "amber_candle", "nightpaper"], default="paper")
@@ -232,6 +240,34 @@ def main(argv=None) -> int:
         _print(ambient.status())
         return 0
 
+    if args.command == "glare":
+        from . import pattern_glare
+        cfg_now = config.load()
+        res = pattern_glare.measure_desktop_pattern_glare(
+            viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
+            screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
+        )
+        _print(res or {"error": "desktop scanline capture unavailable"})
+        return 0 if res else 1
+
+    if args.command == "shader":
+        from . import shader_engine
+        cfg_now = config.load()
+        m = color_matrix.preset(cfg_now.get("preset", "paper"), color_science=cfg_now.get("color_science", "classic"))
+        res = {
+            "gpu": shader_engine.probe_gpu_shader_pipeline(),
+            "params": shader_engine.build_shader_params(
+                m,
+                viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
+                screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
+                lca_blue_defocus=bool(cfg_now.get("lca_blue_defocus", False)),
+                pattern_glare_damp=0.15 if cfg_now.get("pattern_glare_guard", False) else 0.0,
+                smart_document_dark=bool(cfg_now.get("smart_document_dark", False)),
+            ),
+        }
+        _print(res)
+        return 0 if res["gpu"].get("supported") else 1
+
     if args.command == "profile":
         if args.list:
             _print(mhc2.enumerate_display_targets())
@@ -260,11 +296,13 @@ def main(argv=None) -> int:
         m = color_matrix.preset(args.preset, color_science=sci)
         erg = color_matrix.analyze_matrix(m)
         bri = cfg_now.get("backlight_night") if config.is_night() else cfg_now.get("backlight_day")
+        age = args.age if getattr(args, "age", None) is not None else int(cfg_now.get("observer_age", 32))
         medi = color_matrix.estimate_ocular_medi(
             m,
             backlight_pct=float(bri or 60),
             viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
             screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
+            observer_age=age,
         )
         print(f"preset {args.preset!r} (color_science={sci!r}):")
         for row in m:
@@ -279,7 +317,8 @@ def main(argv=None) -> int:
             f"(melanopic reduction={erg['melanopic_reduction_pct']}%)"
         )
         print(
-            f"  ocular mEDI -> {medi['ocular_medi_lux']} lux at {cfg_now.get('viewing_distance_cm', 60)} cm "
+            f"  ocular mEDI -> corneal={medi['ocular_medi_lux']} lx, retinal(age={age})={medi['retinal_medi_lux']} lx "
+            f"at {cfg_now.get('viewing_distance_cm', 60)} cm "
             f"(Brown 2022 <=10 lux evening target: {'PASS' if medi['brown_evening_compliant'] else 'EXCEEDS'})"
         )
         return 0
@@ -470,6 +509,17 @@ def doctor(repair: bool = False) -> int:
             print("[info] ambient light sensor: none detected (normal on external desktop monitors)")
     except Exception as exc:
         print(f"[info] ambient light sensor query: {exc}")
+
+    # 4c) GPU DirectX 11 HLSL spatial shader probe
+    try:
+        from . import shader_engine
+        sp = shader_engine.probe_gpu_shader_pipeline()
+        if sp.get("supported"):
+            print(f"[ok] DirectX {sp.get('feature_level')} HLSL shader compiler ready (PS={sp.get('ps_dxbc_bytes')} B DXBC)")
+        else:
+            print(f"[info] DirectX 11 shader probe: {sp.get('error', 'unavailable')}")
+    except Exception as exc:
+        print(f"[info] DirectX 11 shader probe: {exc}")
 
     # 5) font smoothing
     try:

@@ -31,6 +31,10 @@ from paperscreen import (
     color_matrix,
     config,
     daemon,
+    mhc2,
+    ocular,
+    pattern_glare,
+    shader_engine,
     signals,
     tray,
     winlib,
@@ -728,6 +732,113 @@ class MonitorOffsetsTests(unittest.TestCase):
         mock_ddc_set.assert_any_call(102, 75)
         mock_wmi_set.assert_called_with(50)
         self.assertEqual(len(rep["set"]), 3)
+
+
+class Ciec203AndCam16HkTests(unittest.TestCase):
+    def test_cie203_age_transmittance_and_retinal_medi(self):
+        self.assertEqual(color_matrix.age_melanopic_correction(32), 1.0)
+        young = color_matrix.age_melanopic_correction(15)
+        older = color_matrix.age_melanopic_correction(65)
+        elderly = color_matrix.age_melanopic_correction(80)
+        self.assertGreater(young, 1.0)
+        self.assertLess(older, 0.90)
+        self.assertLess(elderly, older)
+
+        m = color_matrix.preset("paper")
+        medi_32 = color_matrix.estimate_ocular_medi(m, observer_age=32)
+        medi_70 = color_matrix.estimate_ocular_medi(m, observer_age=70)
+        self.assertEqual(medi_32["ocular_medi_lux"], medi_32["retinal_medi_lux"])
+        self.assertLess(medi_70["retinal_medi_lux"], medi_70["ocular_medi_lux"])
+
+    def test_cam16_hk_perceived_lightness_invariance(self):
+        m_hk = color_matrix.preset("paper", color_science="cam16_hk")
+        w_out = color_matrix.apply_matrix(m_hk, (1.0, 1.0, 1.0))
+        hk_out = color_matrix.srgb_to_cam16_hk(w_out)
+        hk_ref = color_matrix.srgb_to_cam16_hk((0.90, 0.90, 0.90))
+        self.assertLess(abs(hk_out["J_hk"] - hk_ref["J_hk"]), 2.0)
+
+
+class WilkinsPatternGlareTests(unittest.TestCase):
+    def test_3cpd_grating_triggers_high_pattern_glare_while_flat_is_low(self):
+        ppd = pattern_glare.pixels_per_degree(1920, 1080, 24.0, 60.0)
+        period_px = max(2, int(round(ppd / 3.0)))
+        stripes = [1.0 if (i % period_px) < (period_px / 2.0) else 0.05 for i in range(512)]
+        rep_stripe = pattern_glare.analyze_scanlines(stripes, 60.0, 24.0, 1920, 512)
+        rep_flat = pattern_glare.analyze_scanlines([0.85] * 512, 60.0, 24.0, 1920, 512)
+        self.assertEqual(rep_stripe["risk_level"], "high")
+        self.assertGreater(rep_stripe["pattern_glare_index"], 0.65)
+        self.assertEqual(rep_flat["risk_level"], "low")
+        self.assertEqual(rep_flat["pattern_glare_index"], 0.0)
+
+
+class DynamicalCircadianOdeTests(unittest.TestCase):
+    def test_fjk99_and_komal_2026_daytime_gate(self):
+        # Entrained noon state under bright sunlight should activate Komal daytime depolarization block
+        noon_st = circadian.default_ode_state(bedtime_hour=23, local_hour=13.0)
+        noon_st["n"] = 0.60
+        out_day = circadian.step_circadian_ode(noon_st, medi_lux=800.0, dt_hours=1.0, local_hour=13.0)
+        self.assertTrue(out_day["komal_daytime_gate_active"])
+        self.assertGreater(out_day["melatonin_suppression_pct"], 80.0)
+
+        # Late evening dim screen keeps Komal gate open for natural nocturnal sensitivity
+        eve_st = circadian.default_ode_state(bedtime_hour=23, local_hour=22.5)
+        eve_st["n"] = 0.08
+        out_eve = circadian.step_circadian_ode(eve_st, medi_lux=5.0, dt_hours=0.5, local_hour=22.5)
+        self.assertFalse(out_eve["komal_daytime_gate_active"])
+        self.assertLess(out_eve["melatonin_suppression_pct"], 15.0)
+        self.assertGreater(out_eve["melatonin_blend"], 0.4)
+
+
+class OcularBioMetricsAndPwmTests(unittest.TestCase):
+    def test_iris_11_7mm_pinhole_distance_and_ear_blink_completeness(self):
+        # At 600 px focal length and ~11.7 px iris width -> 60.0 cm exactly
+        d_cm = ocular.distance_cm_from_iris(iris_width_px=11.7, focal_length_px=600.0)
+        self.assertEqual(d_cm, 60.0)
+
+        open_pts = [(0, 5), (3, 9), (7, 9), (10, 5), (7, 1), (3, 1)]
+        self.assertAlmostEqual(ocular.eye_aspect_ratio(open_pts), 0.8, places=2)
+
+        ana = ocular.BlinkCompletenessAnalyzer(window_sec=60.0)
+        # 1 complete blink (EAR trough 0.08 <= 0.13) + 1 incomplete blink (EAR trough 0.17)
+        samples = [
+            (0.0, 0.30, 36.0), (0.1, 0.19, 36.0), (0.2, 0.08, 36.0), (0.3, 0.28, 36.0),
+            (5.0, 0.30, 36.0), (5.1, 0.19, 36.0), (5.2, 0.17, 36.0), (5.3, 0.27, 36.0),
+            (10.0, 0.30, 36.0),
+        ]
+        events = [ana.update(t, ear, d) for t, ear, d in samples]
+        self.assertIn("complete", events)
+        self.assertIn("incomplete", events)
+        m = ana.metrics()
+        self.assertEqual(m["complete_blinks"], 1)
+        self.assertEqual(m["incomplete_blinks"], 1)
+        self.assertEqual(m["incomplete_blink_pct"], 50.0)
+        self.assertTrue(m["accommodative_alert"])  # 36 cm < 40 cm
+        self.assertEqual(m["tfos_dry_eye_risk"], "high")
+
+    def test_pwm_safe_backlight_floor_delegates_dimming_to_matrix(self):
+        hw, lum = backlight.resolve_pwm_safe_split(target_level=10, pwm_floor=25)
+        self.assertEqual(hw, 25)
+        self.assertAlmostEqual(lum, 0.4, places=3)
+        hw2, lum2 = backlight.resolve_pwm_safe_split(target_level=60, pwm_floor=25)
+        self.assertEqual(hw2, 60)
+        self.assertEqual(lum2, 1.0)
+
+
+class Dx11ShaderEngineTests(unittest.TestCase):
+    def test_hlsl_compile_and_spatial_cpu_filters(self):
+        probe = shader_engine.probe_gpu_shader_pipeline()
+        self.assertTrue(probe["supported"], f"DX11 probe failed: {probe}")
+        self.assertGreater(probe["vs_dxbc_bytes"], 200)
+        self.assertGreater(probe["ps_dxbc_bytes"], 1000)
+
+        p = color_matrix.preset("paper")
+        px = [(1.0, 1.0, 1.0) if y < 2 else (0.95, 0.1, 0.1) for y in range(5) for _x in range(5)]
+        out = shader_engine.apply_spatial_filters_cpu(
+            px, 5, 5, p, lca_blue_defocus=True, smart_document_dark=True, dither_amp=0.75
+        )
+        # Bright top document area selectively inverted dark; saturated bottom red spared
+        self.assertLess(out[0][0], 0.15)
+        self.assertGreater(out[-1][0], 0.45)
 
 
 

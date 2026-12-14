@@ -35,6 +35,7 @@ from . import (
     color_matrix,
     config,
     logger,
+    pattern_glare,
     signals,
     spawn,
     toasts,
@@ -78,12 +79,14 @@ def matrix_for(
     night_blend: Optional[float] = None,
     melatonin_blend: float = 0.0,
     apl_scale: float = 1.0,
+    pwm_scale: float = 1.0,
 ):
     if cfg is None:
         cfg = config.load()
     sci = cfg.get("color_science", "classic")
     dim = night and cfg.get("night_dim_matrix", False)
-    scale = max(0.70, min(1.0, float(apl_scale)))
+    scale = max(0.25, min(1.0, float(apl_scale))) * max(0.25, min(1.0, float(pwm_scale)))
+    scale = max(0.25, min(1.0, scale))
     if preset == "auto":
         if cfg.get("circadian_continuous", True):
             c_st = circadian.circadian_state(cfg=cfg) if night_blend is None else None
@@ -229,6 +232,9 @@ class Daemon:
         self._last_ambient_backlight: Optional[int] = None
         self._apl_ema: float = 0.5
         self._last_apl_check: float = 0.0
+        self._glare_scale: float = 1.0
+        self._last_glare_check: float = 0.0
+        self._pwm_scale: float = 1.0
         self._last_vcp_kelvin: Optional[int] = None
 
     def _sync_hardware_rgb(self, preset: str, cfg: dict, c_state: Optional[dict] = None) -> None:
@@ -310,11 +316,22 @@ class Daemon:
             level = c_state["target_backlight"]
         else:
             level = cfg["backlight_night"] if night else cfg["backlight_day"]
+        hw_level, pwm_scale = backlight.resolve_pwm_safe_split(level, cfg.get("monitor_pwm_safe_floor", 20))
+        self._pwm_scale = pwm_scale
         self.last_circadian_backlight = level
         try:
-            backlight.set_brightness(level, offsets=cfg.get("monitor_offsets"))
+            backlight.set_brightness(hw_level, offsets=cfg.get("monitor_offsets"))
         except Exception as exc:
             logger.debug(f"turn_on backlight set: {exc}", exc)
+        if pwm_scale < 0.999:
+            target = matrix_for(
+                p, night, cfg=cfg,
+                night_blend=c_state["night_blend"],
+                melatonin_blend=c_state.get("melatonin_blend", 0.0),
+                pwm_scale=pwm_scale,
+            )
+            _lerp_apply(target)
+            self.last_matrix = target
         self._sync_hardware_rgb(p, cfg, c_state)
         if cfg.get("grayscale_smoothing"):
             try:
@@ -750,6 +767,23 @@ class Daemon:
                             # Attenuate blinding white documents gently (up to 14% reduction at APL=1.0)
                             apl_scale = round(1.0 - 0.14 * ((self._apl_ema - 0.60) / 0.40), 2)
 
+                    # Opt-in Wilkins 1-4 cpd Pattern Glare Monitor
+                    if cfg.get("pattern_glare_guard", False):
+                        if (now - self._last_glare_check) >= 2.0:
+                            self._last_glare_check = now
+                            pg = pattern_glare.measure_desktop_pattern_glare(
+                                viewing_distance_cm=float(cfg.get("viewing_distance_cm", 60)),
+                                screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
+                            )
+                            if pg and pg.get("pattern_glare_index", 0.0) > 0.45:
+                                exc_pg = (pg["pattern_glare_index"] - 0.45) / 0.55
+                                self._glare_scale = round(max(0.88, 1.0 - 0.10 * exc_pg), 2)
+                            else:
+                                self._glare_scale = 1.0
+                        apl_scale = round(min(1.0, apl_scale * self._glare_scale), 2)
+                    else:
+                        self._glare_scale = 1.0
+
                     # Integrated 20-20-20 + Blink-Reset Break Scheduler (defers during fullscreen/presentation)
                     if cfg.get("breaks_enabled", True) and not self._is_standalone_breaks_running():
                         quns = winlib.get_user_notification_state()
@@ -797,19 +831,21 @@ class Daemon:
                     elif j.get("active", True):
                         if preset == "auto" and cfg.get("circadian_continuous", True):
                             target_bri = c_state["target_backlight"]
+                            hw_level, self._pwm_scale = backlight.resolve_pwm_safe_split(target_bri, cfg.get("monitor_pwm_safe_floor", 20))
                             if self.last_circadian_backlight is None or abs(target_bri - self.last_circadian_backlight) >= 3:
                                 try:
-                                    backlight.set_brightness(target_bri, offsets=cfg.get("monitor_offsets"))
+                                    backlight.set_brightness(hw_level, offsets=cfg.get("monitor_offsets"))
                                     self.last_circadian_backlight = target_bri
-                                    logger.info(f"Circadian continuous transition: backlight adjusted to {target_bri}%")
+                                    logger.info(f"Circadian continuous transition: backlight adjusted to {hw_level}% (target {target_bri}%)")
                                 except Exception as exc:
                                     logger.debug(f"Backlight circadian transition failed: {exc}")
                         elif night != self.current_night:
                             level = cfg["backlight_night"] if night else cfg["backlight_day"]
+                            hw_level, self._pwm_scale = backlight.resolve_pwm_safe_split(level, cfg.get("monitor_pwm_safe_floor", 20))
                             try:
-                                backlight.set_brightness(level, offsets=cfg.get("monitor_offsets"))
+                                backlight.set_brightness(hw_level, offsets=cfg.get("monitor_offsets"))
                                 self.last_circadian_backlight = level
-                                logger.info(f"Circadian transition: backlight adjusted to {level}%")
+                                logger.info(f"Circadian transition: backlight adjusted to {hw_level}%")
                             except Exception as exc:
                                 logger.debug(f"Backlight circadian transition failed: {exc}")
 
@@ -821,6 +857,7 @@ class Daemon:
                         night_blend=quantized_blend,
                         melatonin_blend=quantized_mel,
                         apl_scale=apl_scale,
+                        pwm_scale=self._pwm_scale,
                     )
                     if target != self.last_matrix:
                         _lerp_apply(target)

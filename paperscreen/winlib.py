@@ -1046,17 +1046,14 @@ def apply_win11_window_style(
         return False
 
 
-def sample_screen_apl(grid_size: int = 16) -> Optional[float]:
-    """Sample pre-Magnification desktop Average Picture Level (0.0..1.0) in <1ms via GDI StretchBlt.
-
-    Because MagSetFullscreenColorEffect runs at DWM post-composition, sampling the
-    desktop DC measures un-attenuated application content luminance without feedback.
-    """
+def _capture_gdi_grid(cols: int, rows: int) -> Optional[tuple[list[float], int, int]]:
+    """Capture downsampled pre-Magnification desktop row-major Rec.709 luma in <1ms."""
     if not IS_WINDOWS:
         return None
     u32 = user32()
     g32 = gdi32()
-    size = max(4, min(64, int(grid_size)))
+    w = max(1, min(128, int(cols)))
+    h = max(1, min(512, int(rows)))
     hdc_screen = None
     hdc_mem = None
     hbm = None
@@ -1091,8 +1088,8 @@ def sample_screen_apl(grid_size: int = 16) -> Optional[float]:
 
         bmi = _BMIH()
         bmi.biSize = ctypes.sizeof(_BMIH)
-        bmi.biWidth = size
-        bmi.biHeight = -size
+        bmi.biWidth = w
+        bmi.biHeight = -h
         bmi.biPlanes = 1
         bmi.biBitCount = 32
         bmi.biCompression = 0
@@ -1115,18 +1112,18 @@ def sample_screen_apl(grid_size: int = 16) -> Optional[float]:
         old_obj = g32.SelectObject(hdc_mem, hbm)
         g32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
         SRCCOPY = 0x00CC0020
-        if not g32.StretchBlt(hdc_mem, 0, 0, size, size, hdc_screen, 0, 0, sw, sh, SRCCOPY):
+        if not g32.StretchBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, sw, sh, SRCCOPY):
             return None
 
-        n_pixels = size * size
+        n_pixels = w * h
         buf = (ctypes.c_uint8 * (n_pixels * 4)).from_address(p_bits.value)
-        total_luma = 0.0
+        lumas = []
         for idx in range(0, n_pixels * 4, 4):
             b = buf[idx] / 255.0
             g = buf[idx + 1] / 255.0
             r = buf[idx + 2] / 255.0
-            total_luma += 0.2126 * r + 0.7152 * g + 0.0722 * b
-        return round(total_luma / n_pixels, 4)
+            lumas.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
+        return lumas, sw, sh
     except Exception:
         return None
     finally:
@@ -1150,6 +1147,35 @@ def sample_screen_apl(grid_size: int = 16) -> Optional[float]:
                 u32.ReleaseDC(None, hdc_screen)
             except Exception:
                 pass
+
+
+def sample_screen_apl(grid_size: int = 16) -> Optional[float]:
+    """Sample pre-Magnification desktop Average Picture Level (0.0..1.0) in <1ms via GDI StretchBlt.
+
+    Because MagSetFullscreenColorEffect runs at DWM post-composition, sampling the
+    desktop DC measures un-attenuated application content luminance without feedback.
+    """
+    size = max(4, min(64, int(grid_size)))
+    res = _capture_gdi_grid(size, size)
+    if not res:
+        return None
+    lumas, _sw, _sh = res
+    return round(sum(lumas) / len(lumas), 4)
+
+
+def sample_vertical_scanlines(rows: int = 256, cols: int = 8) -> Optional[tuple[list[float], int, int]]:
+    """Sample vertically averaged pre-Magnification desktop scanlines (length `rows`) for FFT stripe analysis."""
+    r = max(32, min(512, int(rows)))
+    c = max(1, min(32, int(cols)))
+    res = _capture_gdi_grid(c, r)
+    if not res:
+        return None
+    lumas, sw, sh = res
+    row_means = [
+        sum(lumas[row * c:(row + 1) * c]) / float(c)
+        for row in range(r)
+    ]
+    return row_means, sw, sh
 
 
 def find_tray_window() -> int:
@@ -1217,6 +1243,7 @@ __all__ = [
     "is_windows_night_light_active",
     "apply_win11_window_style",
     "sample_screen_apl",
+    "sample_vertical_scanlines",
     "is_foreground_fullscreen",
     "get_foreground_process_name",
     "kernel32",

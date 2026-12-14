@@ -87,9 +87,10 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
             level = circadian.circadian_state(cfg=cfg)["target_backlight"]
         else:
             level = cfg["backlight_night"] if config.is_night() else cfg["backlight_day"]
+        hw_level, _pwm_scale = backlight.resolve_pwm_safe_split(level, cfg.get("monitor_pwm_safe_floor", 20))
         try:
             report["backlight"] = backlight.set_brightness(
-                level,
+                hw_level,
                 rollback_on_failure=True,
                 offsets=cfg.get("monitor_offsets"),
             )
@@ -183,6 +184,7 @@ def status() -> dict:
                 backlight_pct=float(bri),
                 viewing_distance_cm=float(cfg.get("viewing_distance_cm", 60)),
                 screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
+                observer_age=int(cfg.get("observer_age", 32)),
             )
         except Exception:
             ergonomics = None

@@ -17,8 +17,8 @@ Emissive displays drive high peak luminance, specular white backgrounds, and sat
 
 **PaperScreen** transforms Windows desktops at the OS composition, hardware monitor, and typography layers with **zero third-party runtime dependencies**:
 
-1. **OS-Wide 5x5 Color Matrix Engine (`MagSetFullscreenColorEffect`)**: Maps harsh pure black (`#000000`) to soft charcoal (`#15120F`), compresses peak white (`#FFFFFF`) to warm parchment (`#EAC5A8`), desaturates jarring primaries, and supports calibrated **CIE 1931 Bradford Chromatic Adaptation** (`color_science = "bradford"`).
-2. **Real-Time Perceptual & Circadian Metrology**: Computes **W3C APCA (WCAG 3.0)** readability polarity/contrast ($L_c$) + halation warnings, **CIE S 026:2018** sRGB Melanopic Daylight Efficacy Ratio (**mDER**), and eye-level **Melanopic EDI (lux)** estimation following **Brown et al. (2022) / ISO/CIE 8995-1:2025**.
+1. **OS-Wide 5x5 Color Matrix Engine (`MagSetFullscreenColorEffect`)**: Maps harsh pure black (`#000000`) to soft charcoal (`#15120F`), compresses peak white (`#FFFFFF`) to warm parchment (`#EAC5A8`), desaturates jarring primaries, and supports calibrated **CIE 1931 Bradford CAT** (`color_science = "bradford"`) and **CIECAM16 + Hellwig–Fairchild Helmholtz–Kohlrausch (H–K)** (`color_science = "cam16_hk"`) brightness invariance.
+2. **Real-Time Perceptual & Age-Personalized Circadian Metrology**: Computes **W3C APCA (WCAG 3.0)** readability polarity/contrast ($L_c$) + halation warnings, **CIE S 026:2018** **mDER**, **Pokorny / CIE 203** crystalline lens aging (`observer_age`), **Brown et al. (2022)** eye-level mEDI, **Wilkins `1–4 cpd` Pattern Glare** FFT scoring, and **Forger–Jewett–Kronauer + Komal (*Nature* 2026)** ipRGC daytime-gated circadian dynamics (`circadian_model = "dynamical"`).
 3. **Dual-Channel Hardware Backlight, VCP RGB Gain & Ambient Matching**: Controls external monitor luminance (`0–100%`) and optional hardware RGB gains (`VCP 0x16`/`0x18`/`0x1A`) over **VESA DDC/CI**, internal laptop panels via **WMI**, per-monitor brightness offsets (`monitor_offsets`), and optional **Windows Ambient Light Sensor (ALS)** matching (`ambient_auto_brightness`).
 4. **Windows 11 GPU `MHC2` ICC v4.3 Profile Engine**: Pure-Python ICC v4.3 + Microsoft `MHC2` (`3x4` XYZ matrix + `sf32` 1D LUTs) writer and Windows Color System (`mscms.dll`) association for 10-bit/HDR-ready per-display calibration (`paperscreen profile`).
 5. **Session-Bound Grayscale Typography & Presentation-Aware 20-20-20 + Blink Breaks**: Switches ClearType subpixel rendering to clean grayscale (`SPIF_SENDCHANGE`, never altering permanent registry defaults) and runs an idle-aware, fullscreen-deferring break scheduler inside the resident daemon with daily adherence stats and TFOS slow-blink cues.
@@ -107,7 +107,9 @@ paperscreen config --gui
 | `paperscreen monitors [--vcp]` | Enumerate DDC/CI and WMI displays plus VESA VCP contrast (`0x12`) & RGB gains (`0x16/18/1A`) |
 | `paperscreen circadian` | Report offline NOAA solar elevation, twilight blend, melatonin protection state, and targets |
 | `paperscreen ambient` | Read Windows Ambient Light Sensor (lux) and recommended brightness |
-| `paperscreen matrix [--preset P] [--science S]` | Print 5x5 matrix, rendered endpoints, APCA $L_c$, mDER, and ocular mEDI |
+| `paperscreen matrix [--preset P] [--science S] [--age Y]` | Print 5x5 matrix, APCA $L_c$, mDER, and CIE 203 age-adjusted retinal mEDI |
+| `paperscreen glare` | Measure live desktop Wilkins 1–4 cpd Pattern Glare spatial spectrum |
+| `paperscreen shader` | Compile and verify DirectX 11 HLSL spatial filter pipeline (LCA blur / smart dark / dither) |
 | `paperscreen profile --list \| --apply \| --export PATH \| --reset` | Inspect CCD targets or generate/associate pure-Python ICC v4.3 `MHC2` profiles |
 | `paperscreen doctor [--repair]` | Run API/DDC/Windows 11 HDR & ACM/Night Light/ALS checks or repair stuck hardware/journal state |
 | `paperscreen break [--detached] [--once]` | Run standalone 20-20-20 reminder or detached break worker |
@@ -149,7 +151,7 @@ python -m unittest discover -s tests
 python build_exe.py
 ```
 
-*122 automated tests covering colorimetry/APCA/CIE S 026 metrology, continuous circadian curves, Win32 struct layouts, DDC/WMI offsets, ICC/MHC2 generation, daemon lifecycle/locking, and Parchment Studio GUI interactions.*
+*129 automated tests covering colorimetry/APCA/CIE 203/CAM16 H-K metrology, Wilkins 3 cpd Pattern Glare FFT, FJK99/Komal 2026 circadian ODE, DirectX 11 HLSL shaders, ocular 11.7 mm iris/EAR bio-metrics, Win32 struct layouts, DDC/WMI PWM floor & offsets, ICC/MHC2 generation, daemon lifecycle, and Parchment Studio GUI interactions.*
 
 ---
 

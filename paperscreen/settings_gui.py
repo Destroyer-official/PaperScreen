@@ -39,6 +39,8 @@ from . import (
     logger,
     mhc2,
     paper_engine,
+    pattern_glare,
+    shader_engine,
     signals,
     spawn,
     toasts,
@@ -169,7 +171,11 @@ class SettingsWindow:
         self.var_night_dim = tk.BooleanVar(value=self.cfg.get("night_dim_matrix", False))
         self.var_hw_rgb_gain = tk.BooleanVar(value=self.cfg.get("hardware_rgb_gain", False))
         self.var_apl_guard = tk.BooleanVar(value=self.cfg.get("content_adaptive_dimming", False))
+        self.var_pattern_glare = tk.BooleanVar(value=self.cfg.get("pattern_glare_guard", False))
+        self.var_circadian_model = tk.StringVar(value=self.cfg.get("circadian_model", "classic"))
         self.var_ambient_auto = tk.BooleanVar(value=self.cfg.get("ambient_auto_brightness", False))
+        self.var_observer_age = tk.IntVar(value=int(self.cfg.get("observer_age", 32)))
+        self.var_pwm_floor = tk.IntVar(value=int(self.cfg.get("monitor_pwm_safe_floor", 20)))
         self.var_view_dist = tk.IntVar(value=self.cfg.get("viewing_distance_cm", 60))
         self.var_diag_in = tk.DoubleVar(value=self.cfg.get("screen_diagonal_in", 24.0))
         self.var_lat = tk.StringVar(value="" if self.cfg.get("latitude") is None else str(self.cfg.get("latitude")))
@@ -200,7 +206,11 @@ class SettingsWindow:
         self.var_night_dim.set(bool(self.cfg.get("night_dim_matrix", False)))
         self.var_hw_rgb_gain.set(bool(self.cfg.get("hardware_rgb_gain", False)))
         self.var_apl_guard.set(bool(self.cfg.get("content_adaptive_dimming", False)))
+        self.var_pattern_glare.set(bool(self.cfg.get("pattern_glare_guard", False)))
+        self.var_circadian_model.set(str(self.cfg.get("circadian_model", "classic")))
         self.var_ambient_auto.set(bool(self.cfg.get("ambient_auto_brightness", False)))
+        self.var_observer_age.set(int(self.cfg.get("observer_age", 32)))
+        self.var_pwm_floor.set(int(self.cfg.get("monitor_pwm_safe_floor", 20)))
         self.var_solar_circadian.set(bool(self.cfg.get("solar_circadian", False)))
         self.var_circadian_continuous.set(bool(self.cfg.get("circadian_continuous", True)))
         self.var_view_dist.set(int(self.cfg.get("viewing_distance_cm", 60)))
@@ -517,7 +527,7 @@ class SettingsWindow:
         sci_frame = tk.Frame(toolbar, bg=self.subcard_color)
         sci_frame.pack(side="right")
         tk.Label(sci_frame, text="Color Model:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.sub_color).pack(side="left", padx=(0, 4))
-        cb_sci = ttk.Combobox(sci_frame, textvariable=self.var_color_science, values=["classic", "bradford"], state="readonly", width=9)
+        cb_sci = ttk.Combobox(sci_frame, textvariable=self.var_color_science, values=["classic", "bradford", "cam16_hk"], state="readonly", width=10)
         cb_sci.pack(side="left")
         cb_sci.bind("<<ComboboxSelected>>", lambda _e: self._schedule_live_preview())
 
@@ -713,11 +723,13 @@ class SettingsWindow:
             grade = grade_map.get(erg["comfort_grade"], erg["comfort_grade"])
             pol = "Dark Paper" if is_inv else "Light Paper"
             bri = float(self.var_bri_night.get() if config.is_night() else self.var_bri_day.get())
+            age = int(self.var_observer_age.get()) if hasattr(self, "var_observer_age") else int(self.cfg.get("observer_age", 32))
             medi = color_matrix.estimate_ocular_medi(
                 m,
                 backlight_pct=bri,
                 viewing_distance_cm=float(self.var_view_dist.get() if hasattr(self, "var_view_dist") else self.cfg.get("viewing_distance_cm", 60)),
                 screen_diagonal_in=float(self.var_diag_in.get() if hasattr(self, "var_diag_in") else self.cfg.get("screen_diagonal_in", 24.0)),
+                observer_age=age,
             )
             brown_tag = "PASS <=10lx" if medi["brown_evening_compliant"] else ">10lx Bedtime"
             self.lbl_erg_apca.config(
@@ -726,7 +738,7 @@ class SettingsWindow:
             self.lbl_erg_mel.config(
                 text=(
                     f"mDER: {erg['melanopic_der']:.3f} · Mel. Cut: {erg['melanopic_reduction_pct']:.1f}%\n"
-                    f"Est. Eye mEDI: ~{medi['ocular_medi_lux']} lx ({brown_tag})"
+                    f"Retinal mEDI (age {age}): ~{medi['retinal_medi_lux']} lx ({brown_tag})"
                 )
             )
         except Exception:
@@ -990,6 +1002,12 @@ class SettingsWindow:
             variable=self.var_mel_guard, bg=self.subcard_color, activebackground=self.subcard_color,
             font=("Segoe UI", 8), command=self._draw_circadian_curve
         ).pack(anchor="w")
+        ode_row = tk.Frame(g_l, bg=self.subcard_color)
+        ode_row.pack(anchor="w", pady=(2, 0))
+        tk.Label(ode_row, text="Circadian Model:", font=("Segoe UI", 8), bg=self.subcard_color).pack(side="left")
+        cb_cm = ttk.Combobox(ode_row, textvariable=self.var_circadian_model, values=["classic", "dynamical"], state="readonly", width=10)
+        cb_cm.pack(side="left", padx=(4, 0))
+        cb_cm.bind("<<ComboboxSelected>>", lambda _e: self._draw_circadian_curve())
 
         tk.Checkbutton(
             g_r, text="PWM-Safe Night Matrix Dimming",
@@ -999,6 +1017,11 @@ class SettingsWindow:
         tk.Checkbutton(
             g_r, text="Content-Adaptive Glare Guard (APL)",
             variable=self.var_apl_guard, bg=self.subcard_color, activebackground=self.subcard_color,
+            font=("Segoe UI", 8)
+        ).pack(anchor="w")
+        tk.Checkbutton(
+            g_r, text="Wilkins 3 cpd Pattern Glare Guard",
+            variable=self.var_pattern_glare, bg=self.subcard_color, activebackground=self.subcard_color,
             font=("Segoe UI", 8)
         ).pack(anchor="w")
         tk.Checkbutton(
@@ -1159,13 +1182,17 @@ class SettingsWindow:
             variable=self.var_hotkey, bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 9)
         ).pack(anchor="w", pady=2)
 
-        geom_card = self._section_card(parent, "Ocular Irradiance Geometry (AAO / Brown mEDI Model)")
+        geom_card = self._section_card(parent, "Ocular Irradiance Geometry, CIE 203 Age & PWM Floor")
         geom_row = tk.Frame(geom_card, bg=self.subcard_color)
         geom_row.pack(fill="x")
-        tk.Label(geom_row, text="Viewing Distance (cm):", font=("Segoe UI", 9, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
-        tk.Spinbox(geom_row, from_=30, to=150, width=5, textvariable=self.var_view_dist, command=self._update_ergonomics_card).pack(side="left", padx=(6, 18))
-        tk.Label(geom_row, text="Display Diagonal (in):", font=("Segoe UI", 9, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
-        tk.Spinbox(geom_row, from_=10, to=65, width=6, textvariable=self.var_diag_in, command=self._update_ergonomics_card).pack(side="left", padx=(6, 0))
+        tk.Label(geom_row, text="Dist (cm):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
+        tk.Spinbox(geom_row, from_=30, to=150, width=4, textvariable=self.var_view_dist, command=self._update_ergonomics_card).pack(side="left", padx=(4, 10))
+        tk.Label(geom_row, text="Diag (in):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
+        tk.Spinbox(geom_row, from_=10, to=65, width=5, textvariable=self.var_diag_in, command=self._update_ergonomics_card).pack(side="left", padx=(4, 10))
+        tk.Label(geom_row, text="Age (CIE 203):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
+        tk.Spinbox(geom_row, from_=5, to=100, width=4, textvariable=self.var_observer_age, command=self._update_ergonomics_card).pack(side="left", padx=(4, 10))
+        tk.Label(geom_row, text="PWM Floor %:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
+        tk.Spinbox(geom_row, from_=0, to=80, increment=5, width=4, textvariable=self.var_pwm_floor).pack(side="left", padx=(4, 0))
 
     def _refresh_break_stats(self):
         if not hasattr(self, "lbl_break_stats"):
@@ -1467,6 +1494,15 @@ class SettingsWindow:
                     )
                 st = ambient.status()
                 lines.append(f"Ambient Light Sensor: {st.get('lux')} lx" if st.get("available") else "Ambient Light Sensor: not present")
+                sp = shader_engine.probe_gpu_shader_pipeline()
+                lines.append(
+                    f"DirectX {sp.get('feature_level')} HLSL Shader: READY (PS={sp.get('ps_dxbc_bytes')}B)"
+                    if sp.get("supported")
+                    else f"DirectX 11 Shader: {sp.get('error', 'unavailable')}"
+                )
+                pg = pattern_glare.measure_desktop_pattern_glare()
+                if pg:
+                    lines.append(f"Pattern Glare (1-4 cpd): index={pg['pattern_glare_index']} ({pg['risk_level']}, peak={pg['peak_cpd']} cpd)")
             except Exception as exc:
                 lines.append(f"Diagnostics error: {exc}")
             summary = "\n".join(lines)
@@ -1519,7 +1555,11 @@ class SettingsWindow:
         cfg["night_dim_matrix"] = bool(self.var_night_dim.get())
         cfg["hardware_rgb_gain"] = bool(self.var_hw_rgb_gain.get())
         cfg["content_adaptive_dimming"] = bool(self.var_apl_guard.get())
+        cfg["pattern_glare_guard"] = bool(self.var_pattern_glare.get())
+        cfg["circadian_model"] = str(self.var_circadian_model.get())
         cfg["ambient_auto_brightness"] = bool(self.var_ambient_auto.get())
+        cfg["observer_age"] = int(self.var_observer_age.get())
+        cfg["monitor_pwm_safe_floor"] = int(self.var_pwm_floor.get())
         cfg["monitor_offsets"] = self._current_offsets_dict()
         cfg["viewing_distance_cm"] = int(self.var_view_dist.get())
         cfg["screen_diagonal_in"] = float(self.var_diag_in.get())

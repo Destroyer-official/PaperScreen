@@ -440,6 +440,19 @@ def restore_rgb_gains() -> dict:
     return report
 
 
+def resolve_pwm_safe_split(target_level: int, pwm_floor: int = 20) -> tuple[int, float]:
+    """Keep hardware backlight >= `pwm_floor` to avoid sub-240Hz PWM flicker, delegating extra dim to matrix.
+
+    Returns (hardware_backlight_pct, software_luminance_scale_in_0_25_to_1_0).
+    """
+    tgt = max(0, min(100, int(target_level)))
+    floor = max(0, min(80, int(pwm_floor)))
+    if floor <= 0 or tgt >= floor:
+        return tgt, 1.0
+    ratio = max(0.25, min(1.0, float(tgt) / float(floor)))
+    return floor, round(ratio, 3)
+
+
 def repair() -> dict:
     """Scan journal for unrestored/pending backlight and VCP RGB records and attempt restoration."""
     rep = restore()
@@ -455,6 +468,7 @@ __all__ = [
     "set_brightness",
     "set_rgb_gains",
     "restore_rgb_gains",
+    "resolve_pwm_safe_split",
     "restore",
     "repair",
 ]

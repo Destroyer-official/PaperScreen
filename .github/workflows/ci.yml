@@ -30,6 +30,9 @@ jobs:
         python -m paperscreen --help
         python -m paperscreen matrix --preset warm_reading
         python -m paperscreen matrix --preset paper --science bradford
+        python -m paperscreen matrix --preset paper --science cam16_hk --age 65
         python -m paperscreen matrix --preset inverted_paper
         python -m paperscreen circadian
         python -m paperscreen ambient
+        python -m paperscreen glare
+        python -m paperscreen shader

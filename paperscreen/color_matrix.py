@@ -78,6 +78,191 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
+# CIECAM16 CAT16 cone transform matrix
+_M_CAM16: Mat3 = (
+    (0.401288, 0.650173, -0.051461),
+    (-0.250268, 1.204414, 0.045854),
+    (-0.002079, 0.048952, 0.953127),
+)
+
+
+def srgb_to_cam16_hk(rgb: Tuple[float, float, float], adapting_nits: float = 40.0) -> dict:
+    """Compute CIECAM16 correlates + Hellwig & Fairchild (2022-2024) Helmholtz-Kohlrausch lightness J_hk.
+
+    Accounts for the Helmholtz-Kohlrausch effect where higher chromatic purity increases
+    perceived lightness relative to an achromatic gray of equal luminance Y.
+    """
+    rl, gl, bl = (srgb_to_linear(c) * 100.0 for c in rgb)
+    x, y, z = _mat3_vec(_M_SRGB_TO_XYZ, (rl, gl, bl))
+    xw, yw, zw = (_XYZ_D65[0] * 100.0, _XYZ_D65[1] * 100.0, _XYZ_D65[2] * 100.0)
+
+    la = max(1.0, float(adapting_nits))
+    yb = 20.0
+    c_sur, nc, f_sur = 0.69, 1.0, 1.0
+    k = 1.0 / (5.0 * la + 1.0)
+    k4 = k ** 4
+    fl = 0.2 * k4 * (5.0 * la) + 0.1 * ((1.0 - k4) ** 2) * ((5.0 * la) ** (1.0 / 3.0))
+    n = yb / yw
+    z_exp = 1.48 + math.sqrt(n)
+    nbb = 0.725 * (n ** -0.2)
+    ncb = nbb
+
+    d_adapt = _clamp(f_sur * (1.0 - (1.0 / 3.6) * math.exp((-la - 42.0) / 92.0)), 0.0, 1.0)
+    rw, gw, bw = _mat3_vec(_M_CAM16, (xw, yw, zw))
+    r_c, g_c, b_c = _mat3_vec(_M_CAM16, (x, y, z))
+
+    dr = d_adapt * (yw / rw) + 1.0 - d_adapt
+    dg = d_adapt * (yw / gw) + 1.0 - d_adapt
+    db = d_adapt * (yw / bw) + 1.0 - d_adapt
+
+    def _comp(v: float) -> float:
+        av = abs(fl * v / 100.0) ** 0.42
+        res = (400.0 * av) / (av + 27.13)
+        return (-res if v < 0.0 else res) + 0.1
+
+    ra, ga, ba = _comp(dr * r_c), _comp(dg * g_c), _comp(db * b_c)
+    rw_a, gw_a, bw_a = _comp(dr * rw), _comp(dg * gw), _comp(db * bw)
+
+    a = ra - (12.0 * ga / 11.0) + (ba / 11.0)
+    b_opp = (ra + ga - 2.0 * ba) / 9.0
+    u_ach = (20.0 * ra + 20.0 * ga + 21.0 * ba) / 20.0
+    p2 = (40.0 * ra + 20.0 * ga + ba) / 20.0
+    p2_w = (40.0 * rw_a + 20.0 * gw_a + bw_a) / 20.0
+
+    ach = p2 * nbb
+    aw = max(1e-6, p2_w * nbb)
+    j = 100.0 * ((max(0.0, ach) / aw) ** (c_sur * z_exp)) if ach > 0.0 else 0.0
+
+    h_rad = math.atan2(b_opp, a) % (2.0 * math.pi)
+    h_deg = math.degrees(h_rad)
+    et = 0.25 * (math.cos(h_rad + 2.0) + 3.8)
+    p1 = (50000.0 / 13.0) * nc * ncb * et
+    denom = u_ach + 0.305
+    t_val = (p1 * math.hypot(a, b_opp)) / max(1e-6, denom)
+    alpha = (t_val ** 0.9) * ((1.64 - (0.29 ** n)) ** 0.73)
+    c_val = alpha * math.sqrt(max(0.0, j) / 100.0)
+    m_val = c_val * (fl ** 0.25)
+
+    # Hellwig, Stolitzka & Fairchild (2022-2024) H-K hue factor and additive lightness term
+    f_hk = (
+        -0.160 * math.cos(h_rad)
+        + 0.132 * math.cos(2.0 * h_rad)
+        - 0.405 * math.sin(h_rad)
+        + 0.080 * math.sin(2.0 * h_rad)
+        + 0.792
+    )
+    j_hk = j + max(0.0, f_hk) * (max(0.0, c_val) ** 0.587)
+
+    return {
+        "J": round(j, 2),
+        "C": round(c_val, 2),
+        "M": round(m_val, 2),
+        "h": round(h_deg, 1),
+        "J_hk": round(j_hk, 2),
+    }
+
+
+def cam16_hk_paper_matrix(
+    kelvin: float = 4400.0,
+    desaturation: float = 0.65,
+    black_floor: float = 0.10,
+    white_ceiling: float = 0.90,
+    contrast: float = 1.04,
+    luminance: float = 1.0,
+) -> Matrix:
+    """Build a 5x5 paper matrix with Bradford adaptation + Hellwig-Fairchild H-K lightness invariance.
+
+    Compensates luminance scaling so warm chromatic tints maintain equal perceived
+    CIECAM16 Helmholtz-Kohlrausch lightness (J_hk) to achromatic parchment paper.
+    """
+    m_base = bradford_paper_matrix(
+        kelvin=kelvin,
+        desaturation=desaturation,
+        black_floor=black_floor,
+        white_ceiling=white_ceiling,
+        contrast=contrast,
+        luminance=luminance,
+    )
+    lm = _clamp(luminance, 0.05, 1.0)
+    ref_v = _clamp(lm * _clamp(white_ceiling, 0.2, 1.0), 0.05, 1.0)
+    target_j_hk = srgb_to_cam16_hk((ref_v, ref_v, ref_v))["J_hk"]
+    out_w = apply_matrix(m_base, (1.0, 1.0, 1.0))
+    cur_j_hk = srgb_to_cam16_hk(out_w)["J_hk"]
+
+    if cur_j_hk > 1e-3 and target_j_hk > 1e-3:
+        # Iterative bisection on luminance multiplier to equalize H-K perceived lightness J_hk
+        lo, hi = 0.75, 1.25
+        best_m = m_base
+        for _ in range(10):
+            mid = 0.5 * (lo + hi)
+            cand = bradford_paper_matrix(
+                kelvin=kelvin,
+                desaturation=desaturation,
+                black_floor=black_floor,
+                white_ceiling=min(1.0, white_ceiling * mid),
+                contrast=contrast,
+                luminance=lm,
+            )
+            cw = apply_matrix(cand, (1.0, 1.0, 1.0))
+            cj = srgb_to_cam16_hk(cw)["J_hk"]
+            best_m = cand
+            if cj < target_j_hk:
+                lo = mid
+            else:
+                hi = mid
+        return best_m
+    return m_base
+
+
+def lens_optical_density(wavelength_nm: float, age: int = 32) -> float:
+    """Crystalline lens spectral optical density D(lambda, age) per Pokorny-Smith-Lutze (1987) / CIE 203.
+
+    Captures linear lens yellowing of +0.12 OD/decade (ages 20..60) and accelerated
+    +0.40 OD/decade above age 60 at 400 nm reference, attenuated across visible blue/cyan.
+    """
+    a = _clamp(float(age), 5.0, 100.0)
+    wl = _clamp(float(wavelength_nm), 380.0, 700.0)
+
+    # Pokorny et al. two-component aging shift relative to age 32 at 400 nm
+    def _od400(yr: float) -> float:
+        base = 0.30
+        if yr <= 20.0:
+            return base - 0.06 * ((20.0 - yr) / 15.0)
+        if yr <= 60.0:
+            return base + 0.12 * ((yr - 20.0) / 10.0)
+        return base + 0.12 * 4.0 + 0.40 * ((yr - 60.0) / 10.0)
+
+    # Short-wavelength exponential lens absorption profile (van Norren / CIE 203 envelope)
+    spectral_w = math.exp(-max(0.0, wl - 380.0) / 48.0)
+    if wl >= 580.0:
+        spectral_w *= max(0.0, (700.0 - wl) / 120.0)
+    return max(0.01, _od400(a) * spectral_w)
+
+
+def age_melanopic_correction(age: int = 32) -> float:
+    """Compute age-dependent retinal melanopic correction k_mel(age) per CIE 203 / Sanchez-Cano et al.
+
+    Returns tau_mel(age) / tau_mel(32) where reference observer age=32 yields exact 1.000.
+    """
+    a = _clamp(float(age), 5.0, 100.0)
+    if abs(a - 32.0) < 0.5:
+        return 1.0
+
+    num = 0.0
+    den = 0.0
+    for wl in range(400, 625, 5):
+        # Analytic Dartnall/CIE S 026 melanopsin action spectrum centered at 480 nm
+        x = (wl - 480.0) / 36.0
+        s_mel = math.exp(-0.5 * (x * x)) * (1.0 - 0.12 * max(0.0, (wl - 480.0) / 60.0))
+        s_mel = max(0.0, s_mel)
+        t_age = 10.0 ** (-lens_optical_density(float(wl), int(round(a))))
+        t_ref = 10.0 ** (-lens_optical_density(float(wl), 32))
+        num += s_mel * t_age
+        den += s_mel * t_ref
+
+    return round(num / max(1e-9, den), 4)
+
+
 def srgb_to_linear(c: float) -> float:
     """Convert gamma-encoded sRGB channel (0..1) to linear light (IEC 61966-2-1)."""
     c = _clamp(c, 0.0, 1.0)
@@ -290,6 +475,15 @@ def paper_matrix(
     """
     if color_science == "bradford":
         return bradford_paper_matrix(
+            kelvin=kelvin,
+            desaturation=desaturation,
+            black_floor=black_floor,
+            white_ceiling=white_ceiling,
+            contrast=contrast,
+            luminance=luminance,
+        )
+    if color_science == "cam16_hk":
+        return cam16_hk_paper_matrix(
             kelvin=kelvin,
             desaturation=desaturation,
             black_floor=black_floor,
@@ -563,14 +757,16 @@ def estimate_ocular_medi(
     screen_diagonal_in: float = 24.0,
     peak_nits: float = 250.0,
     content_apl: float = 0.75,
+    observer_age: int = 32,
 ) -> dict:
-    """Estimate eye-level Melanopic EDI (lux) using display photometry & solid-angle geometry.
+    """Estimate eye-level Melanopic EDI (lux) using display photometry, solid angle & CIE 203 age.
 
-    Based on CIE S 026:2018 and Brown et al. (PLOS Biology 2022) / ISO/CIE 8995-1:2025:
-      E_v,eye = (L_eff * A_screen) / d^2
-      mEDI    = E_v,eye * mDER
+    Based on CIE S 026:2018, CIE 203:2012 / Pokorny et al. (1987), and Brown et al. (PLOS Biology 2022):
+      E_v,eye      = (L_eff * A_screen) / d^2
+      mEDI_corneal = E_v,eye * mDER
+      mEDI_retinal = mEDI_corneal * k_mel(observer_age)
 
-    Returns estimated ocular mEDI lux and compliance against the 10 lux pre-bedtime ceiling.
+    Returns corneal & age-adjusted retinal mEDI lux and compliance against the 10 lux pre-bedtime ceiling.
     """
     diag_m = max(0.25, float(screen_diagonal_in)) * 0.0254
     # 16:9 aspect area = (16*9 / 337) * diag^2
@@ -594,13 +790,18 @@ def estimate_ocular_medi(
 
     eye_photopic_lux = (eff_nits * area_m2) / (dist_m ** 2)
     ocular_medi_lux = eye_photopic_lux * mder
+    k_age = age_melanopic_correction(int(observer_age))
+    retinal_medi_lux = ocular_medi_lux * k_age
 
     return {
         "effective_nits": round(eff_nits, 1),
         "eye_photopic_lux": round(eye_photopic_lux, 2),
         "ocular_medi_lux": round(ocular_medi_lux, 2),
-        "brown_evening_compliant": ocular_medi_lux <= 10.0,
-        "brown_sleep_compliant": ocular_medi_lux <= 1.0,
+        "observer_age": int(observer_age),
+        "age_correction_factor": k_age,
+        "retinal_medi_lux": round(retinal_medi_lux, 2),
+        "brown_evening_compliant": retinal_medi_lux <= 10.0,
+        "brown_sleep_compliant": retinal_medi_lux <= 1.0,
     }
 
 
@@ -761,6 +962,10 @@ __all__ = [
     "bradford_cat_matrix",
     "bradford_srgb_matrix",
     "bradford_paper_matrix",
+    "srgb_to_cam16_hk",
+    "cam16_hk_paper_matrix",
+    "lens_optical_density",
+    "age_melanopic_correction",
     "adaptive_paper_matrix",
     "lerp_matrix",
     "ease",

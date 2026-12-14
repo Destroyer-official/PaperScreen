@@ -369,8 +369,9 @@ def circadian_state(now: Optional[datetime.datetime] = None, cfg: Optional[dict]
     base_kelvin = 4400 + (3200 - 4400) * night_blend
     target_kelvin = int(round(base_kelvin + (2200 - base_kelvin) * mel_blend))
 
-    return {
+    res = {
         "mode": "solar" if cfg.get("solar_circadian", False) else "clock",
+        "model": str(cfg.get("circadian_model", "classic")).lower(),
         "continuous": continuous,
         "solar_elevation_deg": round(elev, 2),
         "solar_phase": phase,
@@ -387,6 +388,132 @@ def circadian_state(now: Optional[datetime.datetime] = None, cfg: Optional[dict]
         "day_length_hours": schedule.get("day_length_hours"),
         "is_approximation": is_approx,
         "note": approx_note or None,
+    }
+    if res["model"] == "dynamical":
+        ode = step_circadian_ode(
+            state=None,
+            medi_lux=float(cfg.get("_last_medi_lux", 150.0 if elev >= 0 else 8.0)),
+            dt_hours=0.25,
+            local_hour=now.hour + now.minute / 60.0 + now.second / 3600.0,
+            bedtime_hour=bedtime_h,
+            observer_age=int(cfg.get("observer_age", 32)),
+        )
+        res["ode"] = ode
+        if mel_guard and ode["melatonin_blend"] > res["melatonin_blend"]:
+            res["melatonin_blend"] = ode["melatonin_blend"]
+            res["melatonin_protection_active"] = ode["melatonin_blend"] >= 0.25
+    return res
+
+
+def default_ode_state(bedtime_hour: int = 23, local_hour: float = 12.0) -> Dict[str, float]:
+    """Initialize entrained Forger-Jewett-Kronauer limit-cycle coordinates."""
+    # Subjective CBT_min occurs ~2.5 h before typical 7h wake (= bedtime + 4.5h)
+    cbt_min_h = (float(bedtime_hour) + 4.5) % 24.0
+    theta = 2.0 * math.pi * ((float(local_hour) - cbt_min_h) / 24.0)
+    return {
+        "x": -math.cos(theta),
+        "xc": math.sin(theta),
+        "n": 0.25,
+        "local_hour": float(local_hour) % 24.0,
+    }
+
+
+def step_circadian_ode(
+    state: Optional[Dict[str, float]] = None,
+    medi_lux: float = 50.0,
+    dt_hours: float = 0.25,
+    local_hour: Optional[float] = None,
+    bedtime_hour: int = 23,
+    observer_age: int = 32,
+) -> Dict[str, float | bool]:
+    """Integrate Process L + Process P (FJK99) + Komal et al. (Nature 2026) daytime ipRGC gate.
+
+    Models:
+    - Retinal light adaptation n (Process L) adjusted for CIE 203 observer age transmittance.
+    - Komal et al. (2026) daytime ipRGC depolarization-block gating, preventing daytime
+      environmental brightness from spuriously shifting the master SCN oscillator.
+    - Coupled van der Pol pacemaker (x, xc) via RK4 integration and DLMO / St. Hilaire
+      melatonin suppression estimation.
+    """
+    from . import color_matrix
+
+    if local_hour is None:
+        now_dt = datetime.datetime.now().astimezone()
+        local_hour = now_dt.hour + now_dt.minute / 60.0 + now_dt.second / 3600.0
+
+    st = dict(state) if isinstance(state, dict) else default_ode_state(bedtime_hour, local_hour)
+    x = float(st.get("x", 0.0))
+    xc = float(st.get("xc", 1.0))
+    n = max(0.0, min(1.0, float(st.get("n", 0.25))))
+
+    k_age = color_matrix.age_melanopic_correction(int(observer_age))
+    i_ret = max(0.0, float(medi_lux)) * k_age
+
+    # FJK99 retinal transduction parameters
+    alpha_0 = 0.05
+    i_0 = 9500.0
+    p_exp = 0.5
+    beta = 0.0075
+    g_gain = 33.75
+    tau_x = 24.2
+    mu = 0.13
+    k_c = 0.55
+
+    ratio = (i_ret / i_0) ** p_exp if i_ret > 0.0 else 0.0
+    alpha_i = alpha_0 * (ratio / (1.0 + ratio))
+
+    def _derivs(vx: float, vxc: float, vn: float) -> Tuple[float, float, float]:
+        dn = 60.0 * (alpha_i * (1.0 - vn) - beta * vn)
+        # Komal et al. (Nature 2026): sustained daytime adaptation triggers ipRGC depolarization block
+        # Subjective daytime sits where biological phase is opposite CBT_min (vx > 0.0) and vn >= 0.35
+        komal_gate = 0.20 if (vx > 0.0 and vn >= 0.35) else 1.0
+        b_drive = g_gain * alpha_i * (1.0 - vn) * (1.0 - 0.4 * vx) * (1.0 - 0.4 * vxc) * komal_gate
+        omega = math.pi / 12.0
+        dx = omega * (vxc + b_drive)
+        tau_term = (24.0 / (0.99729 * tau_x)) ** 2
+        dxc = omega * (mu * (vxc - (4.0 / 3.0) * (vxc ** 3)) - vx * (tau_term + k_c * b_drive))
+        return dx, dxc, dn
+
+    # 4th-order Runge-Kutta in substeps <= 0.1h for numerical stability
+    total_h = max(0.001, float(dt_hours))
+    steps = max(1, int(math.ceil(total_h / 0.1)))
+    h_step = total_h / float(steps)
+    for _ in range(steps):
+        k1x, k1xc, k1n = _derivs(x, xc, n)
+        k2x, k2xc, k2n = _derivs(x + 0.5 * h_step * k1x, xc + 0.5 * h_step * k1xc, n + 0.5 * h_step * k1n)
+        k3x, k3xc, k3n = _derivs(x + 0.5 * h_step * k2x, xc + 0.5 * h_step * k2xc, n + 0.5 * h_step * k2n)
+        k4x, k4xc, k4n = _derivs(x + h_step * k3x, xc + h_step * k3xc, n + h_step * k3n)
+        x += (h_step / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+        xc += (h_step / 6.0) * (k1xc + 2.0 * k2xc + 2.0 * k3xc + k4xc)
+        n = max(0.0, min(1.0, n + (h_step / 6.0) * (k1n + 2.0 * k2n + 2.0 * k3n + k4n)))
+
+    # Biological phase relative to CBT_min
+    phase_rad = math.atan2(xc, -x) % (2.0 * math.pi)
+    phase_deg = math.degrees(phase_rad)
+    # DLMO begins ~21:00 (around 245 deg from CBT_min; shifts with phase drift)
+    dlmo_shift_h = ((phase_deg - ((2.0 * math.pi * (((float(local_hour) - ((float(bedtime_hour) + 4.5) % 24.0)) / 24.0))) % (2.0 * math.pi)) * (180.0 / math.pi)) + 180.0) % 360.0 - 180.0
+    dlmo_hour = (float(bedtime_hour) - 2.0 - dlmo_shift_h / 15.0) % 24.0
+
+    # St. Hilaire Hill melatonin suppression at current retinal illuminance (I_50 = 25 mEDI lux)
+    i50 = 25.0
+    mel_supp = (i_ret ** 1.5) / ((i50 ** 1.5) + (i_ret ** 1.5)) if i_ret > 0.0 else 0.0
+    komal_active = bool(x > 0.0 and n >= 0.35)
+    ode_mel_blend = melatonin_window_blend(
+        datetime.datetime.now().astimezone().replace(hour=int(local_hour) % 24, minute=int((local_hour % 1) * 60), second=0),
+        bedtime_hour=int(round((dlmo_hour + 2.0) % 24)),
+    )
+
+    return {
+        "x": round(x, 4),
+        "xc": round(xc, 4),
+        "adaptation_n": round(n, 4),
+        "ode_phase_deg": round(phase_deg, 1),
+        "dlmo_hour": round(dlmo_hour, 2),
+        "melatonin_suppression_pct": round(mel_supp * 100.0, 1),
+        "melatonin_blend": round(ode_mel_blend, 4),
+        "komal_daytime_gate_active": komal_active,
+        "retinal_medi_lux": round(i_ret, 2),
+        "local_hour": round(float(local_hour) % 24.0, 2),
     }
 
 
@@ -418,6 +545,8 @@ __all__ = [
     "get_solar_schedule",
     "melatonin_window_blend",
     "circadian_state",
+    "default_ode_state",
+    "step_circadian_ode",
     "smootherstep",
     "is_solar_night",
 ]
