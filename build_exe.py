@@ -31,6 +31,9 @@ def main() -> int:
         "--onefile",
         "--name=PaperScreen",
         "--collect-all=paperscreen",
+        "--exclude-module=cv2",
+        "--exclude-module=numpy",
+        "--exclude-module=PIL",
         "--paths=.",
         "paperscreen/__main__.py",
     ]

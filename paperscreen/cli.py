@@ -95,6 +95,11 @@ def main(argv=None) -> int:
     sub.add_parser("ambient", help="read Windows Ambient Light Sensor (lux) and brightness recommendation")
     sub.add_parser("glare", help="measure desktop Wilkins 1-4 cpd Pattern Glare spatial spectrum")
     sub.add_parser("shader", help="compile & verify Windows DirectX 11 HLSL spatial filter pipeline")
+    p_oc = sub.add_parser("ocular", help="contactless 11.7 mm iris distance & EAR incomplete blink bio-metrics")
+    p_oc.add_argument("--list-cameras", action="store_true", help="enumerate Windows UVC cameras and capture backend")
+    p_oc.add_argument("--demo", action="store_true", help="run deterministic 60s iris + EAR demo and publish metrics")
+    p_oc.add_argument("--record-ear", type=float, default=None, help="ingest live EAR observation into metrics journal")
+    p_oc.add_argument("--record-iris-px", type=float, default=None, help="ingest horizontal iris width (px) into distance estimate")
 
     p_prof = sub.add_parser("profile", help="Windows 11 GPU MHC2 ICC profile engine (per-monitor / HDR-ready)")
     p_prof.add_argument("--preset", choices=["paper", "sepia", "warm_reading", "eink", "eink_warm", "amber_candle", "nightpaper"], default="paper")
@@ -267,6 +272,32 @@ def main(argv=None) -> int:
         }
         _print(res)
         return 0 if res["gpu"].get("supported") else 1
+
+    if args.command == "ocular":
+        from . import ocular
+        cfg_now = config.load()
+        if args.list_cameras:
+            _print({"cameras": ocular.list_cameras(), "cv2_backend_available": ocular.has_camera_backend()})
+            return 0
+        if args.demo:
+            rep = ocular.simulate_demo_session(
+                focal_length_px=float(cfg_now.get("ocular_focal_length_px", 600.0)),
+                publish=True,
+            )
+            _print({"demo": rep, "status": ocular.status()})
+            return 0
+        if args.record_ear is not None:
+            rep = ocular.record_ocular_sample(
+                ear=float(args.record_ear),
+                iris_width_px=args.record_iris_px,
+                focal_length_px=float(cfg_now.get("ocular_focal_length_px", 600.0)),
+                proximity_alert_cm=float(cfg_now.get("ocular_proximity_alert_cm", 40)),
+                publish=True,
+            )
+            _print(rep)
+            return 0
+        _print(ocular.status())
+        return 0
 
     if args.command == "profile":
         if args.list:

@@ -80,9 +80,9 @@ paperscreen settings
 paperscreen config --gui
 ```
 
-- **Tab 1 — `Display & Matrix`**: 10 clickable visual preset swatch cards, `Classic` / `Bradford CAT` color model toggle, Invert Dark Paper toggle, live **Simulated Reading & Syntax Code Preview** card, and real-time **APCA $L_c$ / WCAG / mDER / Eye mEDI** telemetry.
-- **Tab 2 — `Circadian & Apps`**: Day/night backlight sliders, interactive **24-hour Circadian Curve** (showing twilight ramp & Brown `<= 10 lx` melatonin protection band), opt-in NOAA solar timing, hardware VCP RGB gain, content-adaptive APL glare guard, Ambient Light Sensor check, fullscreen auto-pause, excluded apps, and per-app presets (`app_presets`).
-- **Tab 3 — `Breaks & Ergonomics`**: Presentation-aware 20-20-20 timer intervals, TFOS slow complete blink cues, daily adherence counters with **Take Break Now** action, ClearType grayscale font smoothing toggle, hotkey control, and viewing-distance / screen-diagonal geometry inputs.
+- **Tab 1 — `Display & Matrix`**: 10 clickable visual preset swatch cards, `Classic` / `Bradford CAT` / `CAM16 H-K` color model selector, **DX11 Spatial Shaders** bar (`LCA Blue Defocus`, `Smart Doc-Only Dark`, `Live DX11 Overlay`), Invert Dark Paper toggle, live **Simulated Reading & Syntax Code Preview** card, and real-time **APCA $L_c$ / WCAG / mDER / Retinal mEDI** telemetry.
+- **Tab 2 — `Circadian & Apps`**: Day/night backlight sliders, interactive **24-hour Circadian Curve** (showing twilight ramp, Brown `<= 10 lx` melatonin protection band, and FJK99 DLMO marker + Komal 2026 gate status), opt-in NOAA solar timing, `classic` / `dynamical` circadian selector, hardware VCP RGB gain, content-adaptive APL & Wilkins pattern glare guards, Ambient Light Sensor check, fullscreen auto-pause, excluded apps, and per-app presets (`app_presets`).
+- **Tab 3 — `Breaks & Ergonomics`**: Presentation-aware 20-20-20 timer intervals, TFOS slow complete blink cues, daily adherence counters with **Take Break Now** action, ClearType grayscale font smoothing toggle, hotkey control, CIE 203 observer age, PWM safe floor %, viewing-distance / diagonal geometry, and **Contactless Ocular Telemetry (11.7 mm Iris + EAR)** controls.
 - **Tab 4 — `Hardware & Doctor`**: Non-blocking DDC/CI & WMI monitor scan showing live VCP Contrast/RGB gains with per-monitor brightness offset spinboxes (`-50%` to `+50%`), Windows 11 GPU `MHC2` ICC profile install/export/reset controls, and live Windows display diagnostics & repair.
 
 ---
@@ -110,6 +110,7 @@ paperscreen config --gui
 | `paperscreen matrix [--preset P] [--science S] [--age Y]` | Print 5x5 matrix, APCA $L_c$, mDER, and CIE 203 age-adjusted retinal mEDI |
 | `paperscreen glare` | Measure live desktop Wilkins 1–4 cpd Pattern Glare spatial spectrum |
 | `paperscreen shader` | Compile and verify DirectX 11 HLSL spatial filter pipeline (LCA blur / smart dark / dither) |
+| `paperscreen ocular [--list-cameras \| --demo]` | Query UVC cameras, run iris-distance & EAR blink simulation, or ingest live sensor metrics |
 | `paperscreen profile --list \| --apply \| --export PATH \| --reset` | Inspect CCD targets or generate/associate pure-Python ICC v4.3 `MHC2` profiles |
 | `paperscreen doctor [--repair]` | Run API/DDC/Windows 11 HDR & ACM/Night Light/ALS checks or repair stuck hardware/journal state |
 | `paperscreen break [--detached] [--once]` | Run standalone 20-20-20 reminder or detached break worker |
@@ -121,7 +122,7 @@ paperscreen config --gui
 
 ## Configuration & Architecture
 
-Configuration is stored cleanly in `%APPDATA%\PaperScreen\config.json` (see [DOCUMENTATION.md](DOCUMENTATION.md) for full schema details, including `app_presets`, `monitor_offsets`, `color_science`, `melanopic_guard`, `hardware_rgb_gain`, `content_adaptive_dimming`, and `ambient_auto_brightness`).
+Configuration is stored cleanly in `%APPDATA%\PaperScreen\config.json` (see [DOCUMENTATION.md](DOCUMENTATION.md) for full schema details, including `app_presets`, `monitor_offsets`, `color_science`, `melanopic_guard`, `shader_compositor`, `lca_blue_defocus`, `smart_document_dark`, `circadian_model`, `ocular_telemetry`, `hardware_rgb_gain`, `content_adaptive_dimming`, and `ambient_auto_brightness`).
 
 ### Engineering Guarantees
 - **Session-Bound Magnification API**: DWM tears down process transforms automatically upon exit; emergency cleanup (`paperscreen doctor --repair`) resets matrix, DDC brightness, VCP RGB gains, ClearType smoothing, and MHC2 associations transactionally.
@@ -151,7 +152,7 @@ python -m unittest discover -s tests
 python build_exe.py
 ```
 
-*129 automated tests covering colorimetry/APCA/CIE 203/CAM16 H-K metrology, Wilkins 3 cpd Pattern Glare FFT, FJK99/Komal 2026 circadian ODE, DirectX 11 HLSL shaders, ocular 11.7 mm iris/EAR bio-metrics, Win32 struct layouts, DDC/WMI PWM floor & offsets, ICC/MHC2 generation, daemon lifecycle, and Parchment Studio GUI interactions.*
+*134 automated tests covering colorimetry/APCA/CIE 203/CAM16 H-K metrology, Wilkins 3 cpd Pattern Glare FFT, FJK99/Komal 2026 circadian ODE, DirectX 11 HLSL shaders (offscreen GPU execution + DXGI overlay), ocular 11.7 mm iris/EAR bio-metrics, Win32 struct layouts, DDC/WMI PWM floor & offsets, ICC/MHC2 generation, daemon lifecycle, and Parchment Studio GUI interactions.*
 
 ---
 

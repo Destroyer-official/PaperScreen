@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import ctypes
 import math
+import struct
+import threading
+import time
 from ctypes import wintypes
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import color_matrix
+from . import color_matrix, logger
 
 PAPER_VERTEX_SHADER_HLSL = r"""
 struct VSOut {
@@ -34,7 +37,8 @@ struct VSOut {
 };
 VSOut main_vs(uint vid : SV_VertexID) {
     VSOut o;
-    float2 p = float2((vid << 1) & 2, vid & 2);
+    // Clockwise fullscreen triangle so D3D11 default back-face culling preserves all pixels
+    float2 p = float2(vid & 2, (vid << 1) & 2);
     o.uv = float2(p.x, 1.0 - p.y);
     o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
     return o;
@@ -384,12 +388,793 @@ def apply_spatial_filters_cpu(
     return out
 
 
+# ---------------- Direct3D 11 ctypes structs & GUIDs ----------------
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _make_guid(s: str) -> _GUID:
+    import uuid
+    u = uuid.UUID(s)
+    b = u.bytes_le
+    g = _GUID()
+    ctypes.memmove(ctypes.byref(g), b, 16)
+    return g
+
+
+_IID_IDXGIDevice = _make_guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c")
+_IID_IDXGIFactory2 = _make_guid("50c83a1c-e072-4c48-87b0-3630fa36a6d0")
+_IID_IDXGIOutput1 = _make_guid("00cddea8-939b-4b83-a340-a685226666cc")
+_IID_ID3D11Texture2D = _make_guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c")
+
+
+class _D3D11_BUFFER_DESC(ctypes.Structure):
+    _fields_ = [
+        ("ByteWidth", wintypes.UINT),
+        ("Usage", wintypes.UINT),
+        ("BindFlags", wintypes.UINT),
+        ("CPUAccessFlags", wintypes.UINT),
+        ("MiscFlags", wintypes.UINT),
+        ("StructureByteStride", wintypes.UINT),
+    ]
+
+
+class _D3D11_TEXTURE2D_DESC(ctypes.Structure):
+    _fields_ = [
+        ("Width", wintypes.UINT),
+        ("Height", wintypes.UINT),
+        ("MipLevels", wintypes.UINT),
+        ("ArraySize", wintypes.UINT),
+        ("Format", wintypes.UINT),
+        ("SampleCount", wintypes.UINT),
+        ("SampleQuality", wintypes.UINT),
+        ("Usage", wintypes.UINT),
+        ("BindFlags", wintypes.UINT),
+        ("CPUAccessFlags", wintypes.UINT),
+        ("MiscFlags", wintypes.UINT),
+    ]
+
+
+class _D3D11_SUBRESOURCE_DATA(ctypes.Structure):
+    _fields_ = [
+        ("pSysMem", ctypes.c_void_p),
+        ("SysMemPitch", wintypes.UINT),
+        ("SysMemSlicePitch", wintypes.UINT),
+    ]
+
+
+class _D3D11_SAMPLER_DESC(ctypes.Structure):
+    _fields_ = [
+        ("Filter", wintypes.UINT),
+        ("AddressU", wintypes.UINT),
+        ("AddressV", wintypes.UINT),
+        ("AddressW", wintypes.UINT),
+        ("MipLODBias", ctypes.c_float),
+        ("MaxAnisotropy", wintypes.UINT),
+        ("ComparisonFunc", wintypes.UINT),
+        ("BorderColor", ctypes.c_float * 4),
+        ("MinLOD", ctypes.c_float),
+        ("MaxLOD", ctypes.c_float),
+    ]
+
+
+class _D3D11_VIEWPORT(ctypes.Structure):
+    _fields_ = [
+        ("TopLeftX", ctypes.c_float),
+        ("TopLeftY", ctypes.c_float),
+        ("Width", ctypes.c_float),
+        ("Height", ctypes.c_float),
+        ("MinDepth", ctypes.c_float),
+        ("MaxDepth", ctypes.c_float),
+    ]
+
+
+class _D3D11_MAPPED_SUBRESOURCE(ctypes.Structure):
+    _fields_ = [
+        ("pData", ctypes.c_void_p),
+        ("RowPitch", wintypes.UINT),
+        ("DepthPitch", wintypes.UINT),
+    ]
+
+
+class _DXGI_SAMPLE_DESC(ctypes.Structure):
+    _fields_ = [("Count", wintypes.UINT), ("Quality", wintypes.UINT)]
+
+
+class _DXGI_SWAP_CHAIN_DESC1(ctypes.Structure):
+    _fields_ = [
+        ("Width", wintypes.UINT),
+        ("Height", wintypes.UINT),
+        ("Format", wintypes.UINT),
+        ("Stereo", wintypes.BOOL),
+        ("SampleDesc", _DXGI_SAMPLE_DESC),
+        ("BufferUsage", wintypes.UINT),
+        ("BufferCount", wintypes.UINT),
+        ("Scaling", wintypes.UINT),
+        ("SwapEffect", wintypes.UINT),
+        ("AlphaMode", wintypes.UINT),
+        ("Flags", wintypes.UINT),
+    ]
+
+
+class _DXGI_OUTPUT_DESC(ctypes.Structure):
+    _fields_ = [
+        ("DeviceName", wintypes.WCHAR * 32),
+        ("DesktopCoordinates", wintypes.RECT),
+        ("AttachedToDesktop", wintypes.BOOL),
+        ("Rotation", wintypes.UINT),
+        ("Monitor", wintypes.HMONITOR),
+    ]
+
+
+class _DXGI_OUTDUPL_POINTER_POSITION(ctypes.Structure):
+    _fields_ = [("Position", wintypes.POINT), ("Visible", wintypes.BOOL)]
+
+
+class _DXGI_OUTDUPL_FRAME_INFO(ctypes.Structure):
+    _fields_ = [
+        ("LastPresentTime", ctypes.c_int64),
+        ("LastMouseUpdateTime", ctypes.c_int64),
+        ("AccumulatedFrames", wintypes.UINT),
+        ("RectsCoalesced", wintypes.BOOL),
+        ("ProtectedContentMaskedOut", wintypes.BOOL),
+        ("PointerPosition", _DXGI_OUTDUPL_POINTER_POSITION),
+        ("TotalMetadataBufferSize", wintypes.UINT),
+        ("PointerShapeBufferSize", wintypes.UINT),
+    ]
+
+
+def _vtbl(ptr_val: int):
+    return ctypes.cast(
+        ctypes.cast(ptr_val, ctypes.POINTER(ctypes.c_void_p))[0],
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+
+
+def _pack_cbuffer(params: dict) -> bytes:
+    """Pack build_shader_params() dict into the 96-byte 16-byte-aligned cbuffer b0."""
+    return struct.pack(
+        "<24f",
+        *params["m0"],
+        *params["m1"],
+        *params["m2"],
+        *params["m4"],
+        *params["inv_size"],
+        float(params["blue_sigma_px"]),
+        float(params["glare_damp"]),
+        float(params["smart_dark_thr"]),
+        float(params["dither_amp"]),
+        float(params["px_per_deg"]),
+        0.0,
+    )
+
+
+class GpuShaderProcessor:
+    """Real GPU D3D11 offscreen executor for `PAPER_PIXEL_SHADER_HLSL`.
+
+    Creates a persistent `ID3D11Device` (Hardware first, then WARP fallback),
+    uploads RGBA8 textures, dispatches the full-screen triangle shader on the GPU,
+    and reads back filtered pixels with exact `RowPitch` alignment.
+    """
+
+    def __init__(self, driver: str = "auto") -> None:
+        self._lock = threading.Lock()
+        self._dev = ctypes.c_void_p()
+        self._ctx = ctypes.c_void_p()
+        self._vs = ctypes.c_void_p()
+        self._ps = ctypes.c_void_p()
+        self._cb = ctypes.c_void_p()
+        self._samp = ctypes.c_void_p()
+        self.driver = "uninitialized"
+        self.feature_level = ""
+        self._init_d3d11(driver=driver)
+
+    def _init_d3d11(self, driver: str = "auto") -> None:
+        vs_bc = compile_hlsl(PAPER_VERTEX_SHADER_HLSL, "main_vs", "vs_5_0")
+        ps_bc = compile_hlsl(PAPER_PIXEL_SHADER_HLSL, "main_ps", "ps_5_0")
+        try:
+            d3d11 = ctypes.WinDLL("d3d11")
+        except OSError as exc:
+            raise PaperShaderError(f"d3d11.dll unavailable: {exc}") from exc
+
+        d3d11.D3D11CreateDevice.argtypes = [
+            ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
+            ctypes.POINTER(wintypes.UINT), wintypes.UINT, wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        d3d11.D3D11CreateDevice.restype = ctypes.c_long
+
+        feat = wintypes.UINT()
+        levels = (wintypes.UINT * 3)(0xB100, 0xB000, 0xA100)
+        attempts = [1, 5] if driver == "auto" else ([5] if driver == "warp" else [1])
+        hr = -1
+        for drv in attempts:
+            hr = d3d11.D3D11CreateDevice(
+                None, drv, None, 0, levels, 3, 7,
+                ctypes.byref(self._dev), ctypes.byref(feat), ctypes.byref(self._ctx),
+            )
+            if hr == 0 and self._dev.value:
+                self.driver = "hardware" if drv == 1 else "warp"
+                break
+        if hr != 0 or not self._dev.value:
+            raise PaperShaderError(f"D3D11CreateDevice failed HRESULT=0x{hr & 0xFFFFFFFF:08X}")
+
+        fl_map = {0xB100: "11_1", 0xB000: "11_0", 0xA100: "10_1"}
+        self.feature_level = fl_map.get(feat.value, hex(feat.value))
+
+        vt_d = _vtbl(self._dev.value)
+        vs_buf = ctypes.create_string_buffer(vs_bc, len(vs_bc))
+        ps_buf = ctypes.create_string_buffer(ps_bc, len(ps_bc))
+        hr_vs = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(vt_d[12])(self._dev.value, vs_buf, len(vs_bc), None, ctypes.byref(self._vs))
+        hr_ps = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(vt_d[15])(self._dev.value, ps_buf, len(ps_bc), None, ctypes.byref(self._ps))
+        if hr_vs != 0 or hr_ps != 0:
+            self.close()
+            raise PaperShaderError(f"CreateShader failed VS=0x{hr_vs & 0xFFFFFFFF:08X} PS=0x{hr_ps & 0xFFFFFFFF:08X}")
+
+        # Dynamic constant buffer (USAGE_DYNAMIC=2, BIND_CONSTANT_BUFFER=4, CPU_ACCESS_WRITE=0x10000)
+        cb_desc = _D3D11_BUFFER_DESC(96, 2, 4, 0x10000, 0, 0)
+        hr_cb = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_BUFFER_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(vt_d[3])(self._dev.value, ctypes.byref(cb_desc), None, ctypes.byref(self._cb))
+        if hr_cb != 0:
+            self.close()
+            raise PaperShaderError(f"CreateBuffer cbuffer failed HRESULT=0x{hr_cb & 0xFFFFFFFF:08X}")
+
+        samp_desc = _D3D11_SAMPLER_DESC(0x15, 3, 3, 3, 0.0, 1, 1, (0.0, 0.0, 0.0, 0.0), 0.0, 3.4e38)
+        hr_s = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_SAMPLER_DESC), ctypes.POINTER(ctypes.c_void_p)
+        )(vt_d[23])(self._dev.value, ctypes.byref(samp_desc), ctypes.byref(self._samp))
+        if hr_s != 0:
+            self.close()
+            raise PaperShaderError(f"CreateSamplerState failed HRESULT=0x{hr_s & 0xFFFFFFFF:08X}")
+
+    def process_rgba(self, rgba_bytes: bytes, width: int, height: int, params: dict) -> bytes:
+        """Execute HLSL vertex+pixel shaders on GPU over tightly packed RGBA8 bytes."""
+        w = max(1, int(width))
+        h = max(1, int(height))
+        expected = w * h * 4
+        if len(rgba_bytes) != expected:
+            raise ValueError(f"Expected {expected} RGBA bytes for {w}x{h}, got {len(rgba_bytes)}")
+
+        with self._lock:
+            if not self._dev.value or not self._ctx.value:
+                raise PaperShaderError("GpuShaderProcessor is closed")
+
+            vt_d = _vtbl(self._dev.value)
+            vt_c = _vtbl(self._ctx.value)
+            t_in = ctypes.c_void_p()
+            srv = ctypes.c_void_p()
+            t_out = ctypes.c_void_p()
+            rtv = ctypes.c_void_p()
+            t_stg = ctypes.c_void_p()
+            try:
+                # 1) Upload input RGBA texture
+                t_in_desc = _D3D11_TEXTURE2D_DESC(w, h, 1, 1, 28, 1, 0, 1, 8, 0, 0)  # IMMUTABLE, SHADER_RESOURCE
+                raw_buf = ctypes.create_string_buffer(rgba_bytes, expected)
+                srd = _D3D11_SUBRESOURCE_DATA(ctypes.cast(raw_buf, ctypes.c_void_p), w * 4, 0)
+                hr1 = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_TEXTURE2D_DESC),
+                    ctypes.POINTER(_D3D11_SUBRESOURCE_DATA), ctypes.POINTER(ctypes.c_void_p),
+                )(vt_d[5])(self._dev.value, ctypes.byref(t_in_desc), ctypes.byref(srd), ctypes.byref(t_in))
+                hr2 = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                )(vt_d[7])(self._dev.value, t_in.value, None, ctypes.byref(srv))
+
+                # 2) Render target & staging readback texture
+                t_out_desc = _D3D11_TEXTURE2D_DESC(w, h, 1, 1, 28, 1, 0, 0, 0x20, 0, 0)
+                hr3 = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_TEXTURE2D_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                )(vt_d[5])(self._dev.value, ctypes.byref(t_out_desc), None, ctypes.byref(t_out))
+                hr4 = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                )(vt_d[9])(self._dev.value, t_out.value, None, ctypes.byref(rtv))
+
+                t_stg_desc = _D3D11_TEXTURE2D_DESC(w, h, 1, 1, 28, 1, 0, 3, 0, 0x20000, 0)
+                hr5 = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_TEXTURE2D_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                )(vt_d[5])(self._dev.value, ctypes.byref(t_stg_desc), None, ctypes.byref(t_stg))
+
+                if any(x != 0 for x in (hr1, hr2, hr3, hr4, hr5)):
+                    raise PaperShaderError(f"GPU texture creation failed ({hr1},{hr2},{hr3},{hr4},{hr5})")
+
+                # 3) Update cbuffer b0 via Map(WRITE_DISCARD=4)
+                cb_mapped = _D3D11_MAPPED_SUBRESOURCE()
+                hr_map_cb = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, wintypes.UINT, ctypes.POINTER(_D3D11_MAPPED_SUBRESOURCE)
+                )(vt_c[14])(self._ctx.value, self._cb.value, 0, 4, 0, ctypes.byref(cb_mapped))
+                if hr_map_cb != 0:
+                    raise PaperShaderError(f"Map cbuffer failed 0x{hr_map_cb & 0xFFFFFFFF:08X}")
+                cb_bytes = _pack_cbuffer(params)
+                ctypes.memmove(cb_mapped.pData, cb_bytes, len(cb_bytes))
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[15])(self._ctx.value, self._cb.value, 0)
+
+                # 4) Pipeline setup & Draw(3, 0)
+                vp = _D3D11_VIEWPORT(0.0, 0.0, float(w), float(h), 0.0, 1.0)
+                rtvs = (ctypes.c_void_p * 1)(rtv.value)
+                srvs = (ctypes.c_void_p * 1)(srv.value)
+                cbs = (ctypes.c_void_p * 1)(self._cb.value)
+                samps = (ctypes.c_void_p * 1)(self._samp.value)
+
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT)(vt_c[24])(self._ctx.value, 4)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(_D3D11_VIEWPORT))(vt_c[44])(self._ctx.value, 1, ctypes.byref(vp))
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)(vt_c[33])(self._ctx.value, 1, rtvs, None)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[11])(self._ctx.value, self._vs.value, None, 0)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[9])(self._ctx.value, self._ps.value, None, 0)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[16])(self._ctx.value, 0, 1, cbs)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[8])(self._ctx.value, 0, 1, srvs)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[10])(self._ctx.value, 0, 1, samps)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT)(vt_c[13])(self._ctx.value, 3, 0)
+
+                # Unbind RTV before CopyResource & staging Map(READ=1)
+                null_rtvs = (ctypes.c_void_p * 1)(None)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)(vt_c[33])(self._ctx.value, 1, null_rtvs, None)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(vt_c[47])(self._ctx.value, t_stg.value, t_out.value)
+
+                out_mapped = _D3D11_MAPPED_SUBRESOURCE()
+                hr_map_out = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, wintypes.UINT, ctypes.POINTER(_D3D11_MAPPED_SUBRESOURCE)
+                )(vt_c[14])(self._ctx.value, t_stg.value, 0, 1, 0, ctypes.byref(out_mapped))
+                if hr_map_out != 0 or not out_mapped.pData:
+                    raise PaperShaderError(f"Map output staging failed 0x{hr_map_out & 0xFFFFFFFF:08X}")
+                try:
+                    stride = out_mapped.RowPitch
+                    row_bytes = w * 4
+                    if stride == row_bytes:
+                        return ctypes.string_at(out_mapped.pData, expected)
+                    chunks = [ctypes.string_at(out_mapped.pData + r * stride, row_bytes) for r in range(h)]
+                    return b"".join(chunks)
+                finally:
+                    ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[15])(self._ctx.value, t_stg.value, 0)
+            finally:
+                for obj in (t_stg, rtv, t_out, srv, t_in):
+                    _com_release(obj.value)
+
+    def close(self) -> None:
+        with self._lock:
+            for attr in ("_samp", "_cb", "_ps", "_vs", "_ctx", "_dev"):
+                ptr = getattr(self, attr, None)
+                if ptr and ptr.value:
+                    _com_release(ptr.value)
+                    setattr(self, attr, ctypes.c_void_p())
+
+    def __enter__(self) -> "GpuShaderProcessor":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def process_spatial_frame(
+    pixels: Sequence[Tuple[float, float, float]],
+    width: int,
+    height: int,
+    matrix: color_matrix.Matrix,
+    lca_blue_defocus: bool = False,
+    smart_document_dark: bool = False,
+    dither_amp: float = 0.75,
+    pattern_glare_damp: float = 0.0,
+    viewing_distance_cm: float = 60.0,
+    screen_diagonal_in: float = 24.0,
+    prefer_gpu: bool = True,
+) -> Dict[str, object]:
+    """Process RGB floats [0..1] via D3D11 GPU shader when available, falling back cleanly to CPU."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    if prefer_gpu:
+        try:
+            rgba = bytearray(w * h * 4)
+            for idx, (r, g, b) in enumerate(pixels):
+                o = idx * 4
+                rgba[o] = max(0, min(255, int(round(r * 255.0))))
+                rgba[o + 1] = max(0, min(255, int(round(g * 255.0))))
+                rgba[o + 2] = max(0, min(255, int(round(b * 255.0))))
+                rgba[o + 3] = 255
+            params = build_shader_params(
+                matrix,
+                width=w,
+                height=h,
+                viewing_distance_cm=viewing_distance_cm,
+                screen_diagonal_in=screen_diagonal_in,
+                lca_blue_defocus=lca_blue_defocus,
+                pattern_glare_damp=pattern_glare_damp,
+                smart_document_dark=smart_document_dark,
+                dither_amp=dither_amp,
+            )
+            with GpuShaderProcessor() as proc:
+                out_bytes = proc.process_rgba(bytes(rgba), w, h, params)
+                out_px = [
+                    (round(out_bytes[i] / 255.0, 5), round(out_bytes[i + 1] / 255.0, 5), round(out_bytes[i + 2] / 255.0, 5))
+                    for i in range(0, len(out_bytes), 4)
+                ]
+                return {"backend": f"d3d11_{proc.driver}", "feature_level": proc.feature_level, "pixels": out_px}
+        except Exception as exc:
+            logger.debug(f"process_spatial_frame GPU path fell back to CPU: {exc}")
+
+    cpu_px = apply_spatial_filters_cpu(
+        pixels,
+        w,
+        h,
+        matrix,
+        lca_blue_defocus=lca_blue_defocus,
+        smart_document_dark=smart_document_dark,
+        dither_amp=dither_amp,
+    )
+    return {"backend": "cpu", "feature_level": None, "pixels": cpu_px}
+
+
+class Dx11OverlayEngine:
+    """Opt-in live Windows 10/11 DXGI Desktop Duplication + DX11 SwapChain compositor.
+
+    Renders the underlying desktop through `PAPER_PIXEL_SHADER_HLSL` onto a click-through
+    topmost window protected by `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE = 0x11)`
+    so Desktop Duplication captures underlying windows without self-capture feedback.
+    Falls back cleanly to Magnification API if WDA, DuplicateOutput, or DRM denies capture.
+    """
+
+    WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+    def __init__(self, output_index: int = 0) -> None:
+        self.output_index = int(output_index)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._paused = False
+        self._thread: Optional[threading.Thread] = None
+        self._ready = threading.Event()
+        self._started_ok = False
+        self._last_error: Optional[str] = None
+        self._params: Optional[dict] = None
+        self._frames_presented: int = 0
+        self._hwnd: int = 0
+
+    @property
+    def is_running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive() and self._started_ok and not self._stop.is_set())
+
+    def update_params(self, params: dict) -> None:
+        with self._lock:
+            self._params = dict(params)
+
+    def pause(self, paused: bool) -> None:
+        with self._lock:
+            self._paused = bool(paused)
+        if self._hwnd:
+            try:
+                from . import winlib
+                winlib.user32().ShowWindow(wintypes.HWND(self._hwnd), 0 if paused else 8)  # SW_HIDE=0, SW_SHOWNA=8
+            except Exception:
+                pass
+
+    def status(self) -> dict:
+        return {
+            "running": self.is_running,
+            "paused": self._paused,
+            "frames_presented": self._frames_presented,
+            "last_error": self._last_error,
+        }
+
+    def start(self, initial_params: Optional[dict] = None, timeout: float = 2.0) -> bool:
+        if self.is_running:
+            if initial_params:
+                self.update_params(initial_params)
+            return True
+        self.stop()
+        self._stop.clear()
+        self._ready.clear()
+        self._started_ok = False
+        self._last_error = None
+        self._frames_presented = 0
+        self._params = dict(initial_params) if initial_params else build_shader_params(color_matrix.identity())
+
+        self._thread = threading.Thread(target=self._run_loop, name="PaperScreenDx11Overlay", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=timeout)
+        return self._started_ok
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._hwnd:
+            try:
+                from . import winlib
+                winlib.user32().PostMessageW(wintypes.HWND(self._hwnd), 0x0010, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self._started_ok = False
+
+    def _run_loop(self) -> None:
+        from . import winlib
+
+        u32 = winlib.user32()
+        k32 = winlib.kernel32()
+        dev = ctypes.c_void_p()
+        ctx = ctypes.c_void_p()
+        dxgi_dev = ctypes.c_void_p()
+        adapter = ctypes.c_void_p()
+        factory2 = ctypes.c_void_p()
+        output = ctypes.c_void_p()
+        output1 = ctypes.c_void_p()
+        dupl = ctypes.c_void_p()
+        swap = ctypes.c_void_p()
+        bb_tex = ctypes.c_void_p()
+        bb_rtv = ctypes.c_void_p()
+        p_vs = ctypes.c_void_p()
+        p_ps = ctypes.c_void_p()
+        cb = ctypes.c_void_p()
+        samp = ctypes.c_void_p()
+        hwnd = wintypes.HWND(0)
+
+        try:
+            vs_bc = compile_hlsl(PAPER_VERTEX_SHADER_HLSL, "main_vs", "vs_5_0")
+            ps_bc = compile_hlsl(PAPER_PIXEL_SHADER_HLSL, "main_ps", "ps_5_0")
+            d3d11 = ctypes.WinDLL("d3d11")
+            d3d11.D3D11CreateDevice.argtypes = [
+                ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
+                ctypes.POINTER(wintypes.UINT), wintypes.UINT, wintypes.UINT,
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT), ctypes.POINTER(ctypes.c_void_p),
+            ]
+            d3d11.D3D11CreateDevice.restype = ctypes.c_long
+
+            feat = wintypes.UINT()
+            levels = (wintypes.UINT * 2)(0xB100, 0xB000)
+            hr = d3d11.D3D11CreateDevice(
+                None, 1, None, 0x20, levels, 2, 7,
+                ctypes.byref(dev), ctypes.byref(feat), ctypes.byref(ctx),
+            )  # D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20
+            if hr != 0 or not dev.value:
+                self._last_error = f"Hardware D3D11 device unavailable (0x{hr & 0xFFFFFFFF:08X})"
+                return
+
+            vt_d = _vtbl(dev.value)
+            # QI IDXGIDevice -> GetAdapter -> EnumOutputs(output_index) -> QI IDXGIOutput1 -> DuplicateOutput
+            hr_qi = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+            )(vt_d[0])(dev.value, ctypes.byref(_IID_IDXGIDevice), ctypes.byref(dxgi_dev))
+            if hr_qi != 0 or not dxgi_dev.value:
+                self._last_error = f"IDXGIDevice QI failed 0x{hr_qi & 0xFFFFFFFF:08X}"
+                return
+
+            vt_dxgi_dev = _vtbl(dxgi_dev.value)
+            hr_ad = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(vt_dxgi_dev[7])(
+                dxgi_dev.value, ctypes.byref(adapter)
+            )
+            if hr_ad != 0 or not adapter.value:
+                self._last_error = f"GetAdapter failed 0x{hr_ad & 0xFFFFFFFF:08X}"
+                return
+
+            vt_ad = _vtbl(adapter.value)
+            hr_f = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+            )(vt_ad[6])(adapter.value, ctypes.byref(_IID_IDXGIFactory2), ctypes.byref(factory2))
+            hr_out = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+            )(vt_ad[7])(adapter.value, self.output_index, ctypes.byref(output))
+            if hr_f != 0 or hr_out != 0 or not output.value:
+                self._last_error = f"DXGI EnumOutputs/Factory2 failed (0x{hr_out & 0xFFFFFFFF:08X})"
+                return
+
+            vt_out = _vtbl(output.value)
+            out_desc = _DXGI_OUTPUT_DESC()
+            ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_DXGI_OUTPUT_DESC))(vt_out[7])(
+                output.value, ctypes.byref(out_desc)
+            )
+            rc = out_desc.DesktopCoordinates
+            w = max(1, rc.right - rc.left)
+            h = max(1, rc.bottom - rc.top)
+
+            hr_o1 = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+            )(vt_out[0])(output.value, ctypes.byref(_IID_IDXGIOutput1), ctypes.byref(output1))
+            if hr_o1 != 0 or not output1.value:
+                self._last_error = "IDXGIOutput1 unavailable"
+                return
+
+            vt_o1 = _vtbl(output1.value)
+            hr_dup = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+            )(vt_o1[22])(output1.value, dev.value, ctypes.byref(dupl))
+            if hr_dup != 0 or not dupl.value:
+                self._last_error = f"DuplicateOutput unsupported or denied (0x{hr_dup & 0xFFFFFFFF:08X})"
+                return
+
+            # Create input-transparent topmost overlay window excluded from capture
+            h_inst = k32.GetModuleHandleW(None)
+            WS_EX_LAYERED = 0x00080000
+            WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_TOPMOST = 0x00000008
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_NOACTIVATE = 0x08000000
+            WS_POPUP = 0x80000000
+
+            u32.CreateWindowExW.restype = wintypes.HWND
+            hwnd = u32.CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                "Static",
+                "PaperScreenShaderOverlay",
+                WS_POPUP,
+                rc.left, rc.top, w, h,
+                None, None, h_inst, None,
+            )
+            if not hwnd:
+                self._last_error = "Overlay CreateWindowExW failed"
+                return
+            self._hwnd = int(hwnd)
+
+            u32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+            u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+            u32.SetLayeredWindowAttributes(hwnd, 0, 255, 0x02)  # LWA_ALPHA = 2
+
+            u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            if not u32.SetWindowDisplayAffinity(hwnd, self.WDA_EXCLUDEFROMCAPTURE):
+                self._last_error = "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) refused; falling back"
+                return
+
+            # SwapChain for HWND (B8G8R8A8_UNORM = 87, USAGE_RENDER_TARGET_OUTPUT = 0x20, FLIP_DISCARD = 4)
+            sc_desc = _DXGI_SWAP_CHAIN_DESC1(w, h, 87, False, _DXGI_SAMPLE_DESC(1, 0), 0x20, 2, 0, 4, 0, 0)
+            vt_f2 = _vtbl(factory2.value)
+            hr_sc = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, wintypes.HWND,
+                ctypes.POINTER(_DXGI_SWAP_CHAIN_DESC1), ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+            )(vt_f2[15])(factory2.value, dev.value, hwnd, ctypes.byref(sc_desc), None, None, ctypes.byref(swap))
+            if hr_sc != 0 or not swap.value:
+                self._last_error = f"CreateSwapChainForHwnd failed 0x{hr_sc & 0xFFFFFFFF:08X}"
+                return
+
+            vt_sc = _vtbl(swap.value)
+            hr_gb = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+            )(vt_sc[9])(swap.value, 0, ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(bb_tex))
+            hr_rtv = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+            )(vt_d[9])(dev.value, bb_tex.value, None, ctypes.byref(bb_rtv))
+            if hr_gb != 0 or hr_rtv != 0:
+                self._last_error = "Backbuffer RTV creation failed"
+                return
+
+            vs_buf = ctypes.create_string_buffer(vs_bc, len(vs_bc))
+            ps_buf = ctypes.create_string_buffer(ps_bc, len(ps_bc))
+            ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+            )(vt_d[12])(dev.value, vs_buf, len(vs_bc), None, ctypes.byref(p_vs))
+            ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+            )(vt_d[15])(dev.value, ps_buf, len(ps_bc), None, ctypes.byref(p_ps))
+
+            cb_desc = _D3D11_BUFFER_DESC(96, 2, 4, 0x10000, 0, 0)
+            ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_BUFFER_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+            )(vt_d[3])(dev.value, ctypes.byref(cb_desc), None, ctypes.byref(cb))
+
+            samp_desc = _D3D11_SAMPLER_DESC(0x15, 3, 3, 3, 0.0, 1, 1, (0.0, 0.0, 0.0, 0.0), 0.0, 3.4e38)
+            ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_SAMPLER_DESC), ctypes.POINTER(ctypes.c_void_p)
+            )(vt_d[23])(dev.value, ctypes.byref(samp_desc), ctypes.byref(samp))
+
+            u32.ShowWindow(hwnd, 8)  # SW_SHOWNA
+            self._started_ok = True
+            self._ready.set()
+
+            vt_c = _vtbl(ctx.value)
+            vt_dupl = _vtbl(dupl.value)
+            vp = _D3D11_VIEWPORT(0.0, 0.0, float(w), float(h), 0.0, 1.0)
+            msg = wintypes.MSG()
+            pmsg = ctypes.byref(msg)
+            frame_info = _DXGI_OUTDUPL_FRAME_INFO()
+
+            while not self._stop.is_set():
+                while u32.PeekMessageW(pmsg, hwnd, 0, 0, 1):
+                    if msg.message == 0x0012:
+                        self._stop.set()
+                        break
+                    u32.TranslateMessage(pmsg)
+                    u32.DispatchMessageW(pmsg)
+
+                if self._paused:
+                    time.sleep(0.05)
+                    continue
+
+                res_ptr = ctypes.c_void_p()
+                hr_acq = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, wintypes.UINT,
+                    ctypes.POINTER(_DXGI_OUTDUPL_FRAME_INFO), ctypes.POINTER(ctypes.c_void_p),
+                )(vt_dupl[8])(dupl.value, 33, ctypes.byref(frame_info), ctypes.byref(res_ptr))
+
+                DXGI_ERROR_WAIT_TIMEOUT = -2005270489  # 0x887A0027
+                if hr_acq == DXGI_ERROR_WAIT_TIMEOUT:
+                    continue
+                if hr_acq != 0:
+                    self._last_error = f"AcquireNextFrame lost/denied (0x{hr_acq & 0xFFFFFFFF:08X})"
+                    break
+
+                try:
+                    if frame_info.ProtectedContentMaskedOut:
+                        self.pause(True)
+                        continue
+                    frame_tex = ctypes.c_void_p()
+                    frame_srv = ctypes.c_void_p()
+                    try:
+                        vt_res = _vtbl(res_ptr.value)
+                        hr_ft = ctypes.WINFUNCTYPE(
+                            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+                        )(vt_res[0])(res_ptr.value, ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(frame_tex))
+                        if hr_ft == 0 and frame_tex.value:
+                            hr_srv = ctypes.WINFUNCTYPE(
+                                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                            )(vt_d[7])(dev.value, frame_tex.value, None, ctypes.byref(frame_srv))
+                            if hr_srv == 0 and frame_srv.value:
+                                with self._lock:
+                                    p_dict = dict(self._params or build_shader_params(color_matrix.identity(), w, h))
+                                p_dict["inv_size"] = (1.0 / float(w), 1.0 / float(h))
+                                cb_m = _D3D11_MAPPED_SUBRESOURCE()
+                                ctypes.WINFUNCTYPE(
+                                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, wintypes.UINT, ctypes.POINTER(_D3D11_MAPPED_SUBRESOURCE)
+                                )(vt_c[14])(ctx.value, cb.value, 0, 4, 0, ctypes.byref(cb_m))
+                                if cb_m.pData:
+                                    cb_bytes = _pack_cbuffer(p_dict)
+                                    ctypes.memmove(cb_m.pData, cb_bytes, len(cb_bytes))
+                                    ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[15])(ctx.value, cb.value, 0)
+
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT)(vt_c[24])(ctx.value, 4)
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(_D3D11_VIEWPORT))(vt_c[44])(ctx.value, 1, ctypes.byref(vp))
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)(vt_c[33])(ctx.value, 1, (ctypes.c_void_p * 1)(bb_rtv.value), None)
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[11])(ctx.value, p_vs.value, None, 0)
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[9])(ctx.value, p_ps.value, None, 0)
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[16])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(cb.value))
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[8])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(frame_srv.value))
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[10])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(samp.value))
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT)(vt_c[13])(ctx.value, 3, 0)
+                                ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT, wintypes.UINT)(vt_sc[8])(swap.value, 1, 0)
+                                self._frames_presented += 1
+                    finally:
+                        _com_release(frame_srv.value)
+                        _com_release(frame_tex.value)
+                finally:
+                    _com_release(res_ptr.value)
+                    ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vt_dupl[14])(dupl.value)
+        except Exception as exc:
+            self._last_error = str(exc)
+            logger.debug(f"Dx11OverlayEngine terminated: {exc}")
+        finally:
+            self._started_ok = False
+            self._ready.set()
+            for obj in (samp, cb, p_ps, p_vs, bb_rtv, bb_tex, swap, dupl, output1, output, factory2, adapter, dxgi_dev, ctx, dev):
+                _com_release(obj.value)
+            if hwnd:
+                try:
+                    u32.DestroyWindow(hwnd)
+                except Exception:
+                    pass
+            self._hwnd = 0
+
+
 __all__ = [
     "PAPER_VERTEX_SHADER_HLSL",
     "PAPER_PIXEL_SHADER_HLSL",
     "PaperShaderError",
+    "GpuShaderProcessor",
+    "Dx11OverlayEngine",
     "build_shader_params",
     "compile_hlsl",
     "probe_gpu_shader_pipeline",
     "apply_spatial_filters_cpu",
+    "process_spatial_frame",
 ]

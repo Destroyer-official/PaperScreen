@@ -197,9 +197,11 @@ def status() -> dict:
         "preset": active_preset,
         "applied_at": journal.get("applied_at"),
         "backlight_level": journal.get("backlight_level"),
+        "shader_compositor": bool(cfg.get("shader_compositor", False)),
         "cleartype": cleartype.status(),
         "ergonomics": ergonomics,
-        "circadian": circadian.circadian_state(cfg=cfg),
+        "circadian": circadian.circadian_state(cfg=cfg, ode_state=journal.get("ode_state")),
+        "ocular": journal.get("ocular_metrics"),
         "break_stats": breaks.get_stats(),
     }
 

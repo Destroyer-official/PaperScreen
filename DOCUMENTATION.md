@@ -17,7 +17,10 @@ paperscreen/
 ├── signals.py              Cross-process journal manager (atomic I/O)
 ├── logger.py               Lightweight rotating file logger (< 2 MB)
 ├── ambient.py              Windows Ambient Light Sensor (WinRT LightSensor) & lux curve
-├── circadian.py            NOAA solar geometry, elevation & continuous twilight engine
+├── circadian.py            NOAA solar geometry, FJK99 + Komal (Nature 2026) circadian ODE, twilight ramps
+├── ocular.py               Contactless 11.7 mm iris distance & EAR incomplete-blink bio-metrics
+├── pattern_glare.py        Pure-Python radix-2 FFT Wilkins 1-4 cpd stripe Pattern Glare detector
+├── shader_engine.py        DirectX 11 HLSL compiler, offscreen GPU executor & DXGI overlay compositor
 ├── winlib.py               Raw Win32 ctypes bindings (Magnification, DXVA2, GDI, DWM, User32, CCD/ACM)
 ├── mhc2.py                 Pure-Python ICC v4.3 + Microsoft MHC2 GPU calibration & WCS associator
 ├── color_matrix.py         Pure-Python 5x5 matrix math, Bradford CAT, APCA & CIE S 026 metrics
@@ -207,7 +210,12 @@ Configuration is stored in `%APPDATA%\PaperScreen\config.json`:
   "pattern_glare_guard": false,
   "lca_blue_defocus": false,
   "smart_document_dark": false,
+  "shader_compositor": false,
   "circadian_model": "classic",
+  "ocular_telemetry": false,
+  "ocular_camera_index": 0,
+  "ocular_focal_length_px": 600.0,
+  "ocular_proximity_alert_cm": 40,
   "ambient_auto_brightness": false,
   "monitor_pwm_safe_floor": 20,
   "monitor_offsets": {},

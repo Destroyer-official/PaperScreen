@@ -35,7 +35,9 @@ from . import (
     color_matrix,
     config,
     logger,
+    ocular,
     pattern_glare,
+    shader_engine,
     signals,
     spawn,
     toasts,
@@ -236,6 +238,12 @@ class Daemon:
         self._last_glare_check: float = 0.0
         self._pwm_scale: float = 1.0
         self._last_vcp_kelvin: Optional[int] = None
+        self._ode_state: Optional[dict] = None
+        self._last_ode_ts: float = 0.0
+        self._dx11_overlay: Optional[shader_engine.Dx11OverlayEngine] = None
+        self._ocular_session: Optional[ocular.OcularCameraSession] = None
+        self._last_ocular_coach_ts: float = 0.0
+        self._proximity_alert_since: Optional[float] = None
 
     def _sync_hardware_rgb(self, preset: str, cfg: dict, c_state: Optional[dict] = None) -> None:
         """Apply hardware DDC/CI VCP RGB gain warmth if `hardware_rgb_gain` is enabled."""
@@ -294,6 +302,144 @@ class Daemon:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _step_persistent_ode(self, cfg: dict, now: float, night: bool) -> Optional[dict]:
+        """Advance & persist FJK99 + Komal (2026) circadian ODE state across daemon runtime."""
+        if str(cfg.get("circadian_model", "classic")).lower() != "dynamical":
+            return None
+        now_dt = datetime.datetime.now().astimezone()
+        local_hr = now_dt.hour + now_dt.minute / 60.0 + now_dt.second / 3600.0
+        if self._ode_state is None:
+            saved_ode = signals.load().get("ode_state")
+            if isinstance(saved_ode, dict) and "x" in saved_ode and "xc" in saved_ode:
+                self._ode_state = dict(saved_ode)
+            else:
+                self._ode_state = circadian.default_ode_state(
+                    bedtime_hour=int(cfg.get("bedtime_hour", 23)),
+                    local_hour=local_hr,
+                )
+        if self._last_ode_ts > 0.0 and (now - self._last_ode_ts) < 30.0 and "dlmo_hour" in self._ode_state:
+            return self._ode_state
+
+        dt_hours = max(0.008, min(2.0, (now - self._last_ode_ts) / 3600.0)) if self._last_ode_ts > 0.0 else (1.0 / 120.0)
+        self._last_ode_ts = now
+
+        cur_m = self.last_matrix if isinstance(self.last_matrix, tuple) else color_matrix.preset(cfg.get("preset", "paper"))
+        bri = float(self.last_circadian_backlight or (cfg.get("backlight_night", 30) if night else cfg.get("backlight_day", 60)))
+        screen_lux = color_matrix.estimate_ocular_medi(
+            cur_m,
+            backlight_pct=bri,
+            viewing_distance_cm=float(cfg.get("viewing_distance_cm", 60)),
+            screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
+            observer_age=int(cfg.get("observer_age", 32)),
+        )["retinal_medi_lux"]
+        amb_lux = 35.0 if not night else 4.0
+        self._ode_state = circadian.step_circadian_ode(
+            state=self._ode_state,
+            medi_lux=float(screen_lux) + amb_lux,
+            dt_hours=dt_hours,
+            local_hour=local_hr,
+            bedtime_hour=int(cfg.get("bedtime_hour", 23)),
+            observer_age=int(cfg.get("observer_age", 32)),
+        )
+        signals.update(ode_state=self._ode_state)
+        return self._ode_state
+
+    def _sync_ocular_closed_loop(self, cfg: dict, j: dict, now: float) -> float:
+        """Maintain opt-in ocular bio-metrics session and return active viewing distance (cm)."""
+        base_dist = float(cfg.get("viewing_distance_cm", 60))
+        if not cfg.get("ocular_telemetry", False):
+            if self._ocular_session is not None:
+                self._ocular_session.stop()
+                self._ocular_session = None
+            self._proximity_alert_since = None
+            return base_dist
+
+        if self._ocular_session is None and ocular.has_camera_backend() and ocular.list_cameras():
+            sess = ocular.OcularCameraSession(
+                camera_index=int(cfg.get("ocular_camera_index", 0)),
+                focal_length_px=float(cfg.get("ocular_focal_length_px", 600.0)),
+                proximity_alert_cm=float(cfg.get("ocular_proximity_alert_cm", 40)),
+            )
+            if sess.start():
+                self._ocular_session = sess
+
+        metrics = None
+        if self._ocular_session is not None:
+            metrics = self._ocular_session.latest_metrics()
+        if not metrics:
+            persisted = j.get("ocular_metrics")
+            if isinstance(persisted, dict) and (now - float(persisted.get("updated_at", 0.0))) < 30.0:
+                metrics = persisted
+
+        if not metrics:
+            self._proximity_alert_since = None
+            return base_dist
+
+        measured_dist = metrics.get("distance_cm")
+        eff_dist = float(measured_dist) if isinstance(measured_dist, (int, float)) else base_dist
+        prox_thr = float(cfg.get("ocular_proximity_alert_cm", 40))
+
+        # Track sustained proximity (< threshold cm) or high TFOS dry-eye risk with 5m cooldown
+        too_close = bool(measured_dist is not None and float(measured_dist) < prox_thr)
+        if too_close:
+            if self._proximity_alert_since is None:
+                self._proximity_alert_since = now
+        else:
+            self._proximity_alert_since = None
+
+        prox_sustained = bool(self._proximity_alert_since is not None and (now - self._proximity_alert_since) >= 20.0)
+        high_dry = metrics.get("tfos_dry_eye_risk") == "high"
+        if (prox_sustained or high_dry) and (now - self._last_ocular_coach_ts) >= 300.0:
+            self._last_ocular_coach_ts = now
+            parts = []
+            if prox_sustained and measured_dist is not None:
+                parts.append(f"Viewing distance ~{measured_dist} cm (< {int(prox_thr)} cm target) — sit back slightly.")
+            if high_dry:
+                parts.append(
+                    f"Incomplete blinks {metrics.get('incomplete_blink_pct', 0)}% ({metrics.get('blinks_per_min', 0)}/min) — take 5 slow full blinks."
+                )
+            if parts:
+                toasts.show_async("PaperScreen Ocular Coach", " ".join(parts), reminder=True)
+        return eff_dist
+
+    def _sync_shader_compositor(
+        self,
+        cfg: dict,
+        target_matrix: color_matrix.Matrix,
+        view_dist_cm: float,
+        glare_damp: float,
+        active: bool,
+    ) -> None:
+        """Start/update or stop opt-in DX11 Desktop Duplication spatial shader overlay."""
+        want = bool(active and cfg.get("shader_compositor", False))
+        if not want:
+            if self._dx11_overlay is not None:
+                self._dx11_overlay.stop()
+                self._dx11_overlay = None
+            return
+
+        params = shader_engine.build_shader_params(
+            target_matrix,
+            viewing_distance_cm=view_dist_cm,
+            screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
+            lca_blue_defocus=bool(cfg.get("lca_blue_defocus", False)),
+            pattern_glare_damp=float(glare_damp),
+            smart_document_dark=bool(cfg.get("smart_document_dark", False)),
+        )
+        if self._dx11_overlay is None:
+            eng = shader_engine.Dx11OverlayEngine()
+            if eng.start(initial_params=params):
+                self._dx11_overlay = eng
+                logger.info("DX11 HLSL Spatial Shader Overlay started cleanly")
+            else:
+                logger.debug(f"DX11 Shader Overlay fallback to Mag API: {eng.status().get('last_error')}")
+        elif self._dx11_overlay.is_running:
+            self._dx11_overlay.update_params(params)
+        else:
+            # Stopped cleanly due to ACCESS_LOST / fullscreen -> recreate cleanly on next cycle
+            self._dx11_overlay.stop()
+            self._dx11_overlay = None
+
     # ---------------- hotkey & menu handling ----------------
 
     def turn_on(self, preset: Optional[str] = None) -> None:
@@ -346,6 +492,9 @@ class Daemon:
     def turn_off(self) -> None:
         """Explicitly deactivate paper mode and restore display to neutral."""
         cfg = config.load()
+        if self._dx11_overlay is not None:
+            self._dx11_overlay.stop()
+            self._dx11_overlay = None
         signals.update(active=False, status="paused", preview_matrix=None)
         _lerp_apply(color_matrix.identity())
         self.last_matrix = color_matrix.identity()
@@ -618,6 +767,12 @@ class Daemon:
                     logger.debug(f"Live preview matrix apply failed: {exc}")
 
         elif cmd_id == tray.CMD_EXIT:
+            if self._dx11_overlay is not None:
+                self._dx11_overlay.stop()
+                self._dx11_overlay = None
+            if self._ocular_session is not None:
+                self._ocular_session.stop()
+                self._ocular_session = None
             _lerp_apply(color_matrix.identity())
             backlight.restore()
             backlight.restore_rgb_gains()
@@ -741,6 +896,9 @@ class Daemon:
 
                     if j.get("active") is False:
                         # Daemon is paused/toggled off
+                        if self._dx11_overlay is not None:
+                            self._dx11_overlay.stop()
+                            self._dx11_overlay = None
                         if self.last_matrix != color_matrix.identity():
                             _lerp_apply(color_matrix.identity())
                             self.last_matrix = color_matrix.identity()
@@ -750,10 +908,15 @@ class Daemon:
 
                     cfg = config.load()
                     preset = j.get("preset") or cfg["preset"]
-                    c_state = circadian.circadian_state(cfg=cfg)
+                    night_prelim = circadian.is_solar_night(cfg=cfg) if cfg.get("solar_circadian") else config.is_night()
+                    ode_now = self._step_persistent_ode(cfg, now, night_prelim)
+                    c_state = circadian.circadian_state(cfg=cfg, ode_state=ode_now)
                     night = c_state["is_night"] if cfg.get("solar_circadian") else config.is_night()
                     quantized_blend = round(float(c_state["night_blend"]), 2)
                     quantized_mel = round(float(c_state.get("melatonin_blend", 0.0)), 2)
+
+                    # Closed-loop Ocular Bio-Metrics (feeds live measured distance_cm into glare & shader)
+                    eff_view_dist = self._sync_ocular_closed_loop(cfg, j, now)
 
                     # Optional Content-Adaptive APL Glare Guard (samples pre-filter desktop luminance ~1 Hz)
                     apl_scale = 1.0
@@ -768,11 +931,12 @@ class Daemon:
                             apl_scale = round(1.0 - 0.14 * ((self._apl_ema - 0.60) / 0.40), 2)
 
                     # Opt-in Wilkins 1-4 cpd Pattern Glare Monitor
+                    glare_damp = 0.0
                     if cfg.get("pattern_glare_guard", False):
                         if (now - self._last_glare_check) >= 2.0:
                             self._last_glare_check = now
                             pg = pattern_glare.measure_desktop_pattern_glare(
-                                viewing_distance_cm=float(cfg.get("viewing_distance_cm", 60)),
+                                viewing_distance_cm=eff_view_dist,
                                 screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
                             )
                             if pg and pg.get("pattern_glare_index", 0.0) > 0.45:
@@ -780,6 +944,8 @@ class Daemon:
                                 self._glare_scale = round(max(0.88, 1.0 - 0.10 * exc_pg), 2)
                             else:
                                 self._glare_scale = 1.0
+                        if self._glare_scale < 0.999:
+                            glare_damp = min(0.35, round((1.0 - self._glare_scale) * 2.0, 3))
                         apl_scale = round(min(1.0, apl_scale * self._glare_scale), 2)
                     else:
                         self._glare_scale = 1.0
@@ -816,6 +982,7 @@ class Daemon:
                                 effective_preset = override
 
                     if paused:
+                        self._sync_shader_compositor(cfg, color_matrix.identity(), eff_view_dist, 0.0, active=False)
                         if self.last_matrix != "paused":
                             _lerp_apply(color_matrix.identity())
                             self.last_matrix = "paused"
@@ -860,7 +1027,11 @@ class Daemon:
                         pwm_scale=self._pwm_scale,
                     )
                     if target != self.last_matrix:
-                        _lerp_apply(target)
+                        if not (self._dx11_overlay and self._dx11_overlay.is_running):
+                            _lerp_apply(target)
+                        else:
+                            # Keep Magnification identity underneath when DX11 overlay applies the transform
+                            winlib.mag_set_color_effect(color_matrix.identity())
                         self.current_preset, self.current_night = effective_preset, night
                         self.last_matrix = target
                         self._sync_hardware_rgb(effective_preset, cfg, c_state)
@@ -871,6 +1042,7 @@ class Daemon:
                         )
                         if self.tray_icon:
                             self.tray_icon.update_tooltip(f"PaperScreen - Active: {effective_preset.title()}", active=True)
+                    self._sync_shader_compositor(cfg, target, eff_view_dist, glare_damp, active=True)
 
                 # Efficient message wait: sleeps up to 500ms, or wakes instantly when a message arrives
                 u32 = winlib.user32()
@@ -880,6 +1052,12 @@ class Daemon:
                     time.sleep(0.04)
         finally:
             logger.info(f"Daemon process {os.getpid()} entering finally cleanup block")
+            if self._dx11_overlay is not None:
+                self._dx11_overlay.stop()
+                self._dx11_overlay = None
+            if self._ocular_session is not None:
+                self._ocular_session.stop()
+                self._ocular_session = None
             if hotkey_ok:
                 winlib.user32().UnregisterHotKey(None, HOTKEY_ID)
             if cycle_hotkey_ok:

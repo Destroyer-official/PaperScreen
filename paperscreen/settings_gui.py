@@ -38,6 +38,7 @@ from . import (
     config,
     logger,
     mhc2,
+    ocular,
     paper_engine,
     pattern_glare,
     shader_engine,
@@ -174,6 +175,11 @@ class SettingsWindow:
         self.var_pattern_glare = tk.BooleanVar(value=self.cfg.get("pattern_glare_guard", False))
         self.var_circadian_model = tk.StringVar(value=self.cfg.get("circadian_model", "classic"))
         self.var_ambient_auto = tk.BooleanVar(value=self.cfg.get("ambient_auto_brightness", False))
+        self.var_lca_defocus = tk.BooleanVar(value=bool(self.cfg.get("lca_blue_defocus", False)))
+        self.var_smart_dark = tk.BooleanVar(value=bool(self.cfg.get("smart_document_dark", False)))
+        self.var_shader_compositor = tk.BooleanVar(value=bool(self.cfg.get("shader_compositor", False)))
+        self.var_ocular_telemetry = tk.BooleanVar(value=bool(self.cfg.get("ocular_telemetry", False)))
+        self.var_ocular_prox = tk.IntVar(value=int(self.cfg.get("ocular_proximity_alert_cm", 40)))
         self.var_observer_age = tk.IntVar(value=int(self.cfg.get("observer_age", 32)))
         self.var_pwm_floor = tk.IntVar(value=int(self.cfg.get("monitor_pwm_safe_floor", 20)))
         self.var_view_dist = tk.IntVar(value=self.cfg.get("viewing_distance_cm", 60))
@@ -209,6 +215,11 @@ class SettingsWindow:
         self.var_pattern_glare.set(bool(self.cfg.get("pattern_glare_guard", False)))
         self.var_circadian_model.set(str(self.cfg.get("circadian_model", "classic")))
         self.var_ambient_auto.set(bool(self.cfg.get("ambient_auto_brightness", False)))
+        self.var_lca_defocus.set(bool(self.cfg.get("lca_blue_defocus", False)))
+        self.var_smart_dark.set(bool(self.cfg.get("smart_document_dark", False)))
+        self.var_shader_compositor.set(bool(self.cfg.get("shader_compositor", False)))
+        self.var_ocular_telemetry.set(bool(self.cfg.get("ocular_telemetry", False)))
+        self.var_ocular_prox.set(int(self.cfg.get("ocular_proximity_alert_cm", 40)))
         self.var_observer_age.set(int(self.cfg.get("observer_age", 32)))
         self.var_pwm_floor.set(int(self.cfg.get("monitor_pwm_safe_floor", 20)))
         self.var_solar_circadian.set(bool(self.cfg.get("solar_circadian", False)))
@@ -531,6 +542,28 @@ class SettingsWindow:
         cb_sci.pack(side="left")
         cb_sci.bind("<<ComboboxSelected>>", lambda _e: self._schedule_live_preview())
 
+        # Spatial Shaders Strip (Phase 3 DX11 HLSL)
+        shader_bar = tk.Frame(
+            parent, bg=self.subcard_color, padx=10, pady=4,
+            highlightthickness=1, highlightbackground=self.border_color
+        )
+        shader_bar.pack(fill="x", pady=(0, 8))
+        tk.Label(shader_bar, text="DX11 Spatial Shaders:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.accent_color).pack(side="left", padx=(0, 6))
+        tk.Checkbutton(
+            shader_bar, text="LCA Blue Defocus", variable=self.var_lca_defocus,
+            bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
+            command=self._update_ergonomics_card,
+        ).pack(side="left", padx=(0, 8))
+        tk.Checkbutton(
+            shader_bar, text="Smart Doc-Only Dark", variable=self.var_smart_dark,
+            bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
+            command=self._update_ergonomics_card,
+        ).pack(side="left", padx=(0, 8))
+        tk.Checkbutton(
+            shader_bar, text="Live DX11 Overlay", variable=self.var_shader_compositor,
+            bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
+        ).pack(side="left")
+
         # Split Studio Body: Left = Sliders, Right = Live Reading Preview & Telemetry
         split = tk.Frame(parent, bg=self.card_color)
         split.pack(fill="both", expand=True)
@@ -685,12 +718,29 @@ class SettingsWindow:
         if not hasattr(self, "preview_card"):
             return
         try:
-            bg_hex = _rgb_to_hex(color_matrix.apply_matrix(m, (1.0, 1.0, 1.0)))
-            title_hex = _rgb_to_hex(color_matrix.apply_matrix(m, (0.10, 0.08, 0.06)))
-            body_hex = _rgb_to_hex(color_matrix.apply_matrix(m, (0.20, 0.18, 0.16)))
-            kw_hex = _rgb_to_hex(color_matrix.apply_matrix(m, (0.15, 0.35, 0.72)))
+            smart_dark = bool(getattr(self, "var_smart_dark", None) and self.var_smart_dark.get())
+            lca_on = bool(getattr(self, "var_lca_defocus", None) and self.var_lca_defocus.get())
+            white_src = (0.04, 0.04, 0.04) if (smart_dark and erg["apca_lc"] >= 0) else (1.0, 1.0, 1.0)
+            title_src = (0.92, 0.90, 0.88) if (smart_dark and erg["apca_lc"] >= 0) else (0.10, 0.08, 0.06)
+            body_src = (0.82, 0.80, 0.78) if (smart_dark and erg["apca_lc"] >= 0) else (0.20, 0.18, 0.16)
+
+            bg_hex = _rgb_to_hex(color_matrix.apply_matrix(m, white_src))
+            title_hex = _rgb_to_hex(color_matrix.apply_matrix(m, title_src))
+            body_hex = _rgb_to_hex(color_matrix.apply_matrix(m, body_src))
+            kw_rgb = color_matrix.apply_matrix(m, (0.15, 0.35, 0.72))
+            if lca_on:
+                # Visually cue Swiatczak-Schaeffel blue LCA softness on preview token
+                kw_rgb = (kw_rgb[0], kw_rgb[1], min(1.0, kw_rgb[2] * 0.85 + 0.08))
+            kw_hex = _rgb_to_hex(kw_rgb)
             str_hex = _rgb_to_hex(color_matrix.apply_matrix(m, (0.16, 0.52, 0.24)))
             num_hex = _rgb_to_hex(color_matrix.apply_matrix(m, (0.72, 0.30, 0.14)))
+
+            tags = []
+            if smart_dark:
+                tags.append("DocDark")
+            if lca_on:
+                tags.append("LCA")
+            tag_str = (" [" + "+".join(tags) + "]") if tags else ""
 
             self.preview_card.config(bg=bg_hex)
             self.preview_code_row.config(bg=bg_hex)
@@ -698,7 +748,7 @@ class SettingsWindow:
             self.preview_body.config(bg=bg_hex, fg=body_hex)
             self.preview_kw.config(bg=bg_hex, fg=kw_hex)
             self.preview_str.config(bg=bg_hex, fg=str_hex)
-            self.preview_num.config(bg=bg_hex, fg=num_hex, text=f"Lc={erg['apca_lc']:+.0f}")
+            self.preview_num.config(bg=bg_hex, fg=num_hex, text=f"Lc={erg['apca_lc']:+.0f}{tag_str}")
         except Exception:
             pass
 
@@ -1075,6 +1125,7 @@ class SettingsWindow:
             sim_cfg["night_end_hour"] = int(self.var_end_hour.get())
             sim_cfg["bedtime_hour"] = int(self.var_bedtime.get())
             sim_cfg["melanopic_guard"] = bool(self.var_mel_guard.get())
+            sim_cfg["circadian_model"] = str(self.var_circadian_model.get())
 
             today = datetime.date.today()
             pts = []
@@ -1102,15 +1153,28 @@ class SettingsWindow:
                 c.create_text(xl, h - 7, text=f"{hr_lbl:02d}h", font=("Segoe UI", 7), fill="#7A7268")
 
             now = datetime.datetime.now().astimezone()
-            cur_st = circadian.circadian_state(now=now, cfg=sim_cfg)
+            persisted_ode = signals.load().get("ode_state") if sim_cfg["circadian_model"] == "dynamical" else None
+            cur_st = circadian.circadian_state(now=now, cfg=sim_cfg, ode_state=persisted_ode)
             frac_now = (now.hour + now.minute / 60.0) / 24.0
             xn = pad_x + frac_now * plot_w
             kn = max(0.0, min(1.0, (cur_st["target_kelvin"] - 2000.0) / 2600.0))
             yn = pad_y + (1.0 - kn) * (plot_h - 14)
+
+            ode_suffix = ""
+            if sim_cfg["circadian_model"] == "dynamical" and isinstance(cur_st.get("ode"), dict):
+                dlmo_h = float(cur_st["ode"].get("dlmo_hour", 21.0))
+                xd = pad_x + (dlmo_h / 24.0) * plot_w
+                c.create_line(xd, pad_y + 6, xd, h - 16, fill="#6E4726", dash=(3, 2), width=1.4)
+                dlmo_hh = int(dlmo_h) % 24
+                dlmo_mm = int(round((dlmo_h % 1.0) * 60)) % 60
+                c.create_text(xd, pad_y + 2, text=f"DLMO {dlmo_hh:02d}:{dlmo_mm:02d}", font=("Segoe UI", 7, "bold"), fill="#6E4726", anchor="n")
+                gate_tag = "Komal Block ON" if cur_st["ode"].get("komal_daytime_gate_active") else "SCN Gate Open"
+                ode_suffix = f" · FJK99 [{gate_tag}]"
+
             c.create_oval(xn - 4, yn - 4, xn + 4, yn + 4, fill=self.green_color, outline="#FFFFFF", width=1.5)
             c.create_text(
                 pad_x + 4, 9, anchor="w",
-                text=f"24h CCT Curve · Now: {cur_st['target_kelvin']} K ({cur_st['solar_phase'].replace('_', ' ')})",
+                text=f"24h CCT Curve · Now: {cur_st['target_kelvin']} K ({cur_st['solar_phase'].replace('_', ' ')}){ode_suffix}",
                 font=("Segoe UI", 8, "bold"), fill=self.accent_color
             )
         except Exception:
@@ -1193,6 +1257,51 @@ class SettingsWindow:
         tk.Spinbox(geom_row, from_=5, to=100, width=4, textvariable=self.var_observer_age, command=self._update_ergonomics_card).pack(side="left", padx=(4, 10))
         tk.Label(geom_row, text="PWM Floor %:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
         tk.Spinbox(geom_row, from_=0, to=80, increment=5, width=4, textvariable=self.var_pwm_floor).pack(side="left", padx=(4, 0))
+
+        ocular_row = tk.Frame(geom_card, bg=self.subcard_color)
+        ocular_row.pack(fill="x", pady=(8, 0))
+        tk.Checkbutton(
+            ocular_row, text="Contactless Ocular Telemetry (11.7mm Iris + EAR)",
+            variable=self.var_ocular_telemetry, bg=self.subcard_color, activebackground=self.subcard_color,
+            font=("Segoe UI", 8, "bold")
+        ).pack(side="left")
+        tk.Label(ocular_row, text="Prox <cm:", font=("Segoe UI", 8), bg=self.subcard_color).pack(side="left", padx=(8, 2))
+        tk.Spinbox(ocular_row, from_=25, to=70, increment=5, width=3, textvariable=self.var_ocular_prox).pack(side="left")
+        tk.Button(
+            ocular_row, text="Probe / Demo", font=("Segoe UI", 8, "bold"), bg="#DFD6C6", fg=self.text_color,
+            relief="flat", padx=8, pady=2, cursor="hand2", command=self._probe_ocular_async
+        ).pack(side="right")
+
+        self.lbl_ocular_status = tk.Label(
+            geom_card,
+            text="Opt-in iris pinhole distance (11.7 mm) & TFOS partial-blink detector runs on demand.",
+            font=("Segoe UI", 8), bg=self.subcard_color, fg=self.sub_color, anchor="w"
+        )
+        self.lbl_ocular_status.pack(fill="x", pady=(4, 0))
+
+    def _probe_ocular_async(self):
+        if hasattr(self, "lbl_ocular_status"):
+            self.lbl_ocular_status.config(text="Probing UVC camera interfaces & ocular bio-metrics...")
+        focal_px = float(self.cfg.get("ocular_focal_length_px", 600.0))
+
+        def _worker():
+            try:
+                st = ocular.status()
+                cams = st.get("camera_count", 0)
+                metrics = st.get("latest_metrics") or ocular.simulate_demo_session(
+                    focal_length_px=focal_px,
+                    publish=False,
+                )
+                msg = (
+                    f"Cameras: {cams} (OpenCV: {'Yes' if st.get('cv2_backend_available') else 'No'}) · "
+                    f"Dist: {metrics.get('distance_cm')} cm · Blinks: {metrics.get('blinks_per_min')}/min · "
+                    f"Incomplete: {metrics.get('incomplete_blink_pct')}% · TFOS Risk: {metrics.get('tfos_dry_eye_risk')}"
+                )
+            except Exception as exc:
+                msg = f"Ocular probe failed: {exc}"
+            self._post_ui(lambda msg=msg: self.lbl_ocular_status.config(text=msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_break_stats(self):
         if not hasattr(self, "lbl_break_stats"):
@@ -1556,8 +1665,13 @@ class SettingsWindow:
         cfg["hardware_rgb_gain"] = bool(self.var_hw_rgb_gain.get())
         cfg["content_adaptive_dimming"] = bool(self.var_apl_guard.get())
         cfg["pattern_glare_guard"] = bool(self.var_pattern_glare.get())
+        cfg["lca_blue_defocus"] = bool(self.var_lca_defocus.get())
+        cfg["smart_document_dark"] = bool(self.var_smart_dark.get())
+        cfg["shader_compositor"] = bool(self.var_shader_compositor.get())
         cfg["circadian_model"] = str(self.var_circadian_model.get())
         cfg["ambient_auto_brightness"] = bool(self.var_ambient_auto.get())
+        cfg["ocular_telemetry"] = bool(self.var_ocular_telemetry.get())
+        cfg["ocular_proximity_alert_cm"] = int(self.var_ocular_prox.get())
         cfg["observer_age"] = int(self.var_observer_age.get())
         cfg["monitor_pwm_safe_floor"] = int(self.var_pwm_floor.get())
         cfg["monitor_offsets"] = self._current_offsets_dict()

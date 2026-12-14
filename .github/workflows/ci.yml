@@ -36,3 +36,4 @@ jobs:
         python -m paperscreen ambient
         python -m paperscreen glare
         python -m paperscreen shader
+        python -m paperscreen ocular --demo

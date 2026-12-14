@@ -304,7 +304,11 @@ def melatonin_window_blend(now: datetime.datetime, bedtime_hour: int = 23) -> fl
     return 0.0
 
 
-def circadian_state(now: Optional[datetime.datetime] = None, cfg: Optional[dict] = None) -> Dict:
+def circadian_state(
+    now: Optional[datetime.datetime] = None,
+    cfg: Optional[dict] = None,
+    ode_state: Optional[dict] = None,
+) -> Dict:
     """Compute continuous circadian phase, solar elevation, and night blend [0..1].
 
     When `solar_circadian` is True, uses NOAA solar elevation mapped through
@@ -390,18 +394,22 @@ def circadian_state(now: Optional[datetime.datetime] = None, cfg: Optional[dict]
         "note": approx_note or None,
     }
     if res["model"] == "dynamical":
-        ode = step_circadian_ode(
-            state=None,
-            medi_lux=float(cfg.get("_last_medi_lux", 150.0 if elev >= 0 else 8.0)),
-            dt_hours=0.25,
-            local_hour=now.hour + now.minute / 60.0 + now.second / 3600.0,
-            bedtime_hour=bedtime_h,
-            observer_age=int(cfg.get("observer_age", 32)),
-        )
+        if isinstance(ode_state, dict) and "x" in ode_state and "xc" in ode_state:
+            ode = dict(ode_state)
+        else:
+            ode = step_circadian_ode(
+                state=ode_state,
+                medi_lux=float(cfg.get("_last_medi_lux", 150.0 if elev >= 0 else 8.0)),
+                dt_hours=0.25,
+                local_hour=now.hour + now.minute / 60.0 + now.second / 3600.0,
+                bedtime_hour=bedtime_h,
+                observer_age=int(cfg.get("observer_age", 32)),
+            )
         res["ode"] = ode
-        if mel_guard and ode["melatonin_blend"] > res["melatonin_blend"]:
-            res["melatonin_blend"] = ode["melatonin_blend"]
-            res["melatonin_protection_active"] = ode["melatonin_blend"] >= 0.25
+        ode_mb = float(ode.get("melatonin_blend", 0.0))
+        if mel_guard and ode_mb > res["melatonin_blend"]:
+            res["melatonin_blend"] = ode_mb
+            res["melatonin_protection_active"] = ode_mb >= 0.25
     return res
 
 
@@ -444,7 +452,8 @@ def step_circadian_ode(
     st = dict(state) if isinstance(state, dict) else default_ode_state(bedtime_hour, local_hour)
     x = float(st.get("x", 0.0))
     xc = float(st.get("xc", 1.0))
-    n = max(0.0, min(1.0, float(st.get("n", 0.25))))
+    n_raw = st.get("n", st.get("adaptation_n", 0.25))
+    n = max(0.0, min(1.0, float(n_raw)))
 
     k_age = color_matrix.age_melanopic_correction(int(observer_age))
     i_ret = max(0.0, float(medi_lux)) * k_age

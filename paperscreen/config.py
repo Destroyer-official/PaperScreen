@@ -48,7 +48,12 @@ DEFAULTS = {
     "pattern_glare_guard": False,   # opt-in Wilkins 1-4 cpd stripe glare spectral monitor & soft contrast trim
     "lca_blue_defocus": False,      # opt-in Swiatczak-Schaeffel Red-in-Focus blue LCA blur in GPU shader mode
     "smart_document_dark": False,   # opt-in ON/OFF local bright-document dark inversion in GPU shader mode
+    "shader_compositor": False,     # opt-in live DX11 Desktop Duplication + HLSL spatial shader overlay
     "circadian_model": "classic",   # classic | dynamical (FJK99 + Komal Nature 2026 ipRGC daytime gate ODE)
+    "ocular_telemetry": False,      # opt-in contactless 11.7mm iris distance + EAR incomplete blink monitor
+    "ocular_camera_index": 0,       # UVC/webcam index when ocular telemetry uses camera frames
+    "ocular_focal_length_px": 600.0,# pinhole focal length calibration (px) for 11.7 mm iris distance
+    "ocular_proximity_alert_cm": 40,# AAO minimum viewing distance alert threshold (cm)
     "ambient_auto_brightness": False,  # opt-in Windows ALS ambient lux brightness matching
     "monitor_pwm_safe_floor": 20,   # minimum hardware backlight % before delegating dimming to PWM-free matrix
     "monitor_offsets": {},          # per-monitor brightness offsets -50..+50 keyed by "<Name> #<N>"
@@ -180,8 +185,13 @@ def _validate(cfg: dict) -> dict:
     out["pattern_glare_guard"] = _safe_bool(out.get("pattern_glare_guard"), DEFAULTS["pattern_glare_guard"])
     out["lca_blue_defocus"] = _safe_bool(out.get("lca_blue_defocus"), DEFAULTS["lca_blue_defocus"])
     out["smart_document_dark"] = _safe_bool(out.get("smart_document_dark"), DEFAULTS["smart_document_dark"])
+    out["shader_compositor"] = _safe_bool(out.get("shader_compositor"), DEFAULTS["shader_compositor"])
     cm_str = str(out.get("circadian_model", "classic")).strip().lower()
     out["circadian_model"] = cm_str if cm_str in ("classic", "dynamical") else "classic"
+    out["ocular_telemetry"] = _safe_bool(out.get("ocular_telemetry"), DEFAULTS["ocular_telemetry"])
+    out["ocular_camera_index"] = _safe_int(out.get("ocular_camera_index"), DEFAULTS["ocular_camera_index"], 0, 16)
+    out["ocular_focal_length_px"] = _safe_float(out.get("ocular_focal_length_px"), DEFAULTS["ocular_focal_length_px"], 100.0, 4000.0)
+    out["ocular_proximity_alert_cm"] = _safe_int(out.get("ocular_proximity_alert_cm"), DEFAULTS["ocular_proximity_alert_cm"], 25, 70)
     out["ambient_auto_brightness"] = _safe_bool(out.get("ambient_auto_brightness"), DEFAULTS["ambient_auto_brightness"])
     out["monitor_pwm_safe_floor"] = _safe_int(out.get("monitor_pwm_safe_floor"), DEFAULTS["monitor_pwm_safe_floor"], 0, 80)
     raw_offsets = out.get("monitor_offsets")

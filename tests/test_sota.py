@@ -840,6 +840,173 @@ class Dx11ShaderEngineTests(unittest.TestCase):
         self.assertLess(out[0][0], 0.15)
         self.assertGreater(out[-1][0], 0.45)
 
+    def test_gpu_shader_processor_real_render_and_rowpitch_warp_and_hw(self):
+        p = color_matrix.preset("paper")
+        # Odd 9x5 grid exercises D3D11 RowPitch alignment on readback
+        px = [(1.0, 1.0, 1.0) if y < 2 else (0.95, 0.10, 0.10) for y in range(5) for _x in range(9)]
+        res = shader_engine.process_spatial_frame(
+            px, 9, 5, p,
+            lca_blue_defocus=True,
+            smart_document_dark=True,
+            dither_amp=0.0,
+            prefer_gpu=True,
+        )
+        self.assertTrue(res["backend"].startswith("d3d11_"), f"Expected GPU backend, got {res['backend']}")
+        # Top white document inverted dark; bottom saturated red spared
+        self.assertLess(res["pixels"][0][0], 0.15)
+        self.assertGreater(res["pixels"][-1][0], 0.45)
+
+        # Direct GpuShaderProcessor WARP check for headless CI safety
+        with shader_engine.GpuShaderProcessor(driver="warp") as proc:
+            params = shader_engine.build_shader_params(p, width=5, height=5, dither_amp=0.0)
+            rgba = bytes([255, 255, 255, 255] * 25)
+            out = proc.process_rgba(rgba, 5, 5, params)
+            self.assertEqual(len(out), 100)
+            self.assertGreater(out[0], out[2])  # warm parchment R > B
+
+    def test_dx11_overlay_lifecycle_and_safe_wda_fallback(self):
+        eng = shader_engine.Dx11OverlayEngine()
+        st = eng.status()
+        self.assertFalse(st["running"])
+        eng.update_params(shader_engine.build_shader_params(color_matrix.preset("paper")))
+        eng.stop()
+
+
+class Phase2Through4ClosedLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.patch_cfg = patch.object(config, "config_dir", return_value=self.tmpdir.name)
+        self.patch_sig = patch.object(signals, "config_dir", return_value=self.tmpdir.name)
+        self.patch_cfg.start()
+        self.patch_sig.start()
+        signals.clear()
+
+    def tearDown(self):
+        self.patch_sig.stop()
+        self.patch_cfg.stop()
+        self.tmpdir.cleanup()
+
+    def test_daemon_persistent_ode_state_and_closed_loop_ocular_nudge(self):
+        import time
+        d = daemon.Daemon()
+        cfg = {
+            **config.DEFAULTS,
+            "circadian_model": "dynamical",
+            "ocular_telemetry": True,
+            "ocular_proximity_alert_cm": 40,
+        }
+        ode_out = d._step_persistent_ode(cfg, now=1000.0, night=False)
+        self.assertIsNotNone(ode_out)
+        self.assertIn("dlmo_hour", ode_out)
+        saved = signals.load()
+        self.assertIn("ode_state", saved)
+        self.assertEqual(saved["ode_state"]["dlmo_hour"], ode_out["dlmo_hour"])
+
+        # Ocular closed-loop distance + TFOS coaching toast trigger
+        metrics = ocular.publish_metrics({
+            "blinks_per_min": 6.0,
+            "incomplete_blink_pct": 50.0,
+            "distance_cm": 34.0,
+            "tfos_dry_eye_risk": "high",
+            "accommodative_alert": True,
+        }, source="test")
+        self.assertEqual(metrics["distance_cm"], 34.0)
+
+        with patch("paperscreen.toasts.show_async") as mock_toast:
+            now_t = time.time()
+            d._proximity_alert_since = now_t - 25.0
+            eff_dist = d._sync_ocular_closed_loop(cfg, signals.load(), now=now_t)
+            self.assertEqual(eff_dist, 34.0)
+            mock_toast.assert_called_once()
+            self.assertIn("34.0 cm", mock_toast.call_args[0][1])
+
+    def test_ocular_camera_session_and_cli_subcommand(self):
+        import time
+        seq = iter([
+            (0.30, 11.7),
+            (0.18, 11.7),
+            (0.08, 11.7),
+            (0.28, 11.7),
+        ])
+        sess = ocular.OcularCameraSession(
+            focal_length_px=600.0,
+            sample_provider=lambda: next(seq, (0.30, 11.7)),
+        )
+        self.assertTrue(sess.start())
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and (not sess.latest_metrics() or sess.latest_metrics()["complete_blinks"] < 1):
+            time.sleep(0.05)
+        m = sess.latest_metrics()
+        sess.stop()
+        self.assertIsNotNone(m)
+        self.assertEqual(m["distance_cm"], 60.0)
+        self.assertGreaterEqual(m["complete_blinks"], 1)
+
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            rc = cli.main(["ocular", "--demo"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertIn("demo", payload)
+        self.assertGreater(payload["demo"]["blinks_per_min"], 0.0)
+
+    def test_settings_studio_v2_shader_and_ocular_controls(self):
+        import gc
+        import time
+        import tkinter as tk
+        from paperscreen import settings_gui
+
+        root = tk.Tk()
+        root.withdraw()
+        app = settings_gui.SettingsWindow(root)
+        try:
+            app.select_preset("paper")
+            light_bg = app.preview_card.cget("bg")
+            app.var_smart_dark.set(True)
+            app.var_lca_defocus.set(True)
+            app.var_shader_compositor.set(True)
+            app.var_ocular_telemetry.set(True)
+            app.var_ocular_prox.set(45)
+            app.var_circadian_model.set("dynamical")
+            app._update_ergonomics_card()
+            app._draw_circadian_curve()
+            dark_bg = app.preview_card.cget("bg")
+            self.assertNotEqual(light_bg, dark_bg)
+            self.assertLess(int(dark_bg[1:3], 16), 0x40)
+
+            with patch("tkinter.messagebox.showinfo"), \
+                 patch("paperscreen.spawn.is_daemon_running", return_value=False), \
+                 patch("paperscreen.paper_engine.apply"), \
+                 patch("paperscreen.backlight.set_brightness"):
+                app._save_and_apply()
+
+            saved = config.load()
+            self.assertTrue(saved["smart_document_dark"])
+            self.assertTrue(saved["lca_blue_defocus"])
+            self.assertTrue(saved["shader_compositor"])
+            self.assertTrue(saved["ocular_telemetry"])
+            self.assertEqual(saved["ocular_proximity_alert_cm"], 45)
+            self.assertEqual(saved["circadian_model"], "dynamical")
+
+            with patch("paperscreen.ocular.status", return_value={
+                "camera_count": 0, "cv2_backend_available": False, "latest_metrics": None,
+            }):
+                app._probe_ocular_async()
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    root.update()
+                    app._drain_ui_queue()
+                    if "TFOS Risk:" in app.lbl_ocular_status.cget("text"):
+                        break
+                    time.sleep(0.02)
+            self.assertIn("TFOS Risk:", app.lbl_ocular_status.cget("text"))
+        finally:
+            app.destroy()
+            del app
+            root.update()
+            root.destroy()
+            del root
+            gc.collect()
 
 
 if __name__ == "__main__":
