@@ -22,6 +22,7 @@ Emissive displays drive high peak luminance, specular white backgrounds, and sat
 3. **Dual-Channel Hardware Backlight, VCP RGB Gain & Ambient Matching**: Controls external monitor luminance (`0–100%`) and optional hardware RGB gains (`VCP 0x16`/`0x18`/`0x1A`) over **VESA DDC/CI**, internal laptop panels via **WMI**, per-monitor brightness offsets (`monitor_offsets`), and optional **Windows Ambient Light Sensor (ALS)** matching (`ambient_auto_brightness`).
 4. **Windows 11 GPU `MHC2` ICC v4.3 Profile Engine**: Pure-Python ICC v4.3 + Microsoft `MHC2` (`3x4` XYZ matrix + `sf32` 1D LUTs) writer and Windows Color System (`mscms.dll`) association for 10-bit/HDR-ready per-display calibration (`paperscreen profile`).
 5. **Session-Bound Grayscale Typography & Presentation-Aware 20-20-20 + Blink Breaks**: Switches ClearType subpixel rendering to clean grayscale (`SPIF_SENDCHANGE`, never altering permanent registry defaults) and runs an idle-aware, fullscreen-deferring break scheduler inside the resident daemon with daily adherence stats and TFOS slow-blink cues.
+6. **DirectX 11 Spatial Shaders & Contactless Ocular Bio-Metrics**: Opt-in inbox `d3dcompiler_47.dll` + `d3d11.dll` HLSL spatial pipeline (`GpuShaderProcessor` & `Dx11OverlayEngine` via `IDXGIOutputDuplication` + `WDA_EXCLUDEFROMCAPTURE`) implementing Swiatczak–Schaeffel blue LCA blur, Wilkins 3 cpd stripe notch, smart document-only dark inversion, and static 8x8 Bayer dithering, paired with closed-loop 11.7 mm iris distance & EAR incomplete-blink coaching (`paperscreen ocular`).
 
 > **Evidence-Based Ergonomics**: Peer-reviewed clinical syntheses (including the 2023 Cochrane Systematic Review and TFOS Lifestyle Report 2023) demonstrate that digital eye strain arises primarily from tear-film evaporation/incomplete blinking, accommodation fatigue, and display-to-surround luminance mismatch — not optical blue wavelength toxicity alone. PaperScreen pairs **ambient/glare attenuation and structured blink + 20-20-20 micro-breaks** with **CIE S 026 / Brown 2022 evening melanopic hygiene**.
 
@@ -80,7 +81,7 @@ paperscreen settings
 paperscreen config --gui
 ```
 
-- **Tab 1 — `Display & Matrix`**: 10 clickable visual preset swatch cards, `Classic` / `Bradford CAT` / `CAM16 H-K` color model selector, **DX11 Spatial Shaders** bar (`LCA Blue Defocus`, `Smart Doc-Only Dark`, `Live DX11 Overlay`), Invert Dark Paper toggle, live **Simulated Reading & Syntax Code Preview** card, and real-time **APCA $L_c$ / WCAG / mDER / Retinal mEDI** telemetry.
+- **Tab 1 — `Display & Matrix`**: 10 clickable visual preset swatch cards (live-recolored per Color Model), `Classic` / `Bradford CAT` / `CAM16 H-K` color model selector, **DX11 Spatial Shaders** bar (`LCA Blue Defocus`, `Smart Doc-Only Dark`, `Live DX11 Overlay`), Invert Dark Paper toggle, live **Simulated Reading & Syntax Code Preview** card, and real-time **APCA $L_c$ / WCAG / mDER / Retinal mEDI** telemetry.
 - **Tab 2 — `Circadian & Apps`**: Day/night backlight sliders, interactive **24-hour Circadian Curve** (showing twilight ramp, Brown `<= 10 lx` melatonin protection band, and FJK99 DLMO marker + Komal 2026 gate status), opt-in NOAA solar timing, `classic` / `dynamical` circadian selector, hardware VCP RGB gain, content-adaptive APL & Wilkins pattern glare guards, Ambient Light Sensor check, fullscreen auto-pause, excluded apps, and per-app presets (`app_presets`).
 - **Tab 3 — `Breaks & Ergonomics`**: Presentation-aware 20-20-20 timer intervals, TFOS slow complete blink cues, daily adherence counters with **Take Break Now** action, ClearType grayscale font smoothing toggle, hotkey control, CIE 203 observer age, PWM safe floor %, viewing-distance / diagonal geometry, and **Contactless Ocular Telemetry (11.7 mm Iris + EAR)** controls.
 - **Tab 4 — `Hardware & Doctor`**: Non-blocking DDC/CI & WMI monitor scan showing live VCP Contrast/RGB gains with per-monitor brightness offset spinboxes (`-50%` to `+50%`), Windows 11 GPU `MHC2` ICC profile install/export/reset controls, and live Windows display diagnostics & repair.
@@ -152,7 +153,7 @@ python -m unittest discover -s tests
 python build_exe.py
 ```
 
-*134 automated tests covering colorimetry/APCA/CIE 203/CAM16 H-K metrology, Wilkins 3 cpd Pattern Glare FFT, FJK99/Komal 2026 circadian ODE, DirectX 11 HLSL shaders (offscreen GPU execution + DXGI overlay), ocular 11.7 mm iris/EAR bio-metrics, Win32 struct layouts, DDC/WMI PWM floor & offsets, ICC/MHC2 generation, daemon lifecycle, and Parchment Studio GUI interactions.*
+*136 automated tests covering colorimetry/APCA/CIE 203/CAM16 H-K metrology, Wilkins 3 cpd Pattern Glare FFT, FJK99/Komal 2026 circadian ODE, DirectX 11 HLSL shaders (offscreen GPU execution + DXGI overlay), ocular 11.7 mm iris/EAR bio-metrics, Win32 struct layouts, DDC/WMI PWM floor & offsets, ICC/MHC2 generation, CLI flags, daemon lifecycle, and Parchment Studio GUI interactions.*
 
 ---
 

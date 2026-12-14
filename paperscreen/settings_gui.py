@@ -73,8 +73,15 @@ class SettingsWindow:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("PaperScreen Studio — Eye-Comfort & Display Calibration")
-        self.root.geometry("780x850")
-        self.root.minsize(690, 720)
+        try:
+            sw = max(720, int(self.root.winfo_screenwidth()))
+            sh = max(640, int(self.root.winfo_screenheight()))
+        except Exception:
+            sw, sh = 1920, 1080
+        win_w = min(800, max(690, sw - 40))
+        win_h = min(850, max(640, sh - 70))
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(690, min(720, win_h))
 
         # Style & Palette (Parchment Studio theme)
         self.bg_color = "#F4EFE6"
@@ -99,6 +106,7 @@ class SettingsWindow:
         self._user_adjusting = True
         self._slider_labels = []
         self.preset_cards: dict[str, tk.Frame] = {}
+        self._preset_chips: list[tuple[str, tk.Label]] = []
         self.monitor_offset_vars: dict[str, tk.IntVar] = {}
 
         self._init_vars()
@@ -378,12 +386,20 @@ class SettingsWindow:
     def _refresh_status_header(self):
         active = self._is_engine_active()
         sci = self.var_color_science.get().upper() if getattr(self, "var_color_science", None) else "CLASSIC"
+        extras = []
+        if getattr(self, "var_circadian_model", None) and self.var_circadian_model.get() == "dynamical":
+            extras.append("FJK99 ODE")
+        if getattr(self, "var_shader_compositor", None) and self.var_shader_compositor.get():
+            extras.append("DX11 Overlay")
+        if getattr(self, "var_ocular_telemetry", None) and self.var_ocular_telemetry.get():
+            extras.append("Ocular")
+        extra_str = (" · " + " + ".join(extras)) if extras else ""
         if active:
             j = signals.load()
             cur = (j.get("preset") or self.var_preset.get()).replace("_", " ").title()
             self.lbl_status.config(text=f"● PaperScreen: ACTIVE ({cur})", fg=self.green_color)
             self.lbl_substatus.config(
-                text=f"Resident background daemon running · Model: {sci} · Native tray & hotkeys synced"
+                text=f"Resident background daemon running · Model: {sci}{extra_str} · Native tray & hotkeys synced"
             )
             self.btn_toggle_engine.config(
                 text="Turn OFF", bg="#F2D7D5", fg=self.red_color,
@@ -392,7 +408,7 @@ class SettingsWindow:
         else:
             self.lbl_status.config(text="○ PaperScreen: INACTIVE", fg=self.sub_color)
             self.lbl_substatus.config(
-                text=f"Real-time preview ready ({sci}) · Click 'Turn ON' to activate resident eye-comfort engine"
+                text=f"Real-time preview ready ({sci}{extra_str}) · Click 'Turn ON' to activate resident eye-comfort engine"
             )
             self.btn_toggle_engine.config(
                 text="Turn ON", bg="#D4EFDF", fg=self.green_color,
@@ -474,6 +490,7 @@ class SettingsWindow:
 
         sci = self.var_color_science.get() or "classic"
         self.preset_cards = {}
+        self._preset_chips = []
         for idx, (pkey, plabel, psub) in enumerate(STUDIO_PRESET_CARDS):
             r_idx, c_idx = divmod(idx, 5)
             card = tk.Frame(
@@ -482,16 +499,7 @@ class SettingsWindow:
             )
             card.grid(row=r_idx, column=c_idx, padx=3, pady=3, sticky="nsew")
 
-            try:
-                pm = (
-                    self._compute_current_matrix()
-                    if pkey == "custom"
-                    else color_matrix.preset("paper" if pkey == "auto" else pkey, color_science=sci)
-                )
-                bg_hex = _rgb_to_hex(color_matrix.apply_matrix(pm, (1.0, 1.0, 1.0)))
-                fg_hex = _rgb_to_hex(color_matrix.apply_matrix(pm, (0.08, 0.08, 0.08)))
-            except Exception:
-                bg_hex, fg_hex = "#EDE2D0", "#1E1915"
+            bg_hex, fg_hex = self._chip_colors_for_preset(pkey, sci)
 
             top_row = tk.Frame(card, bg=self.subcard_color, cursor="hand2")
             top_row.pack(fill="x")
@@ -500,6 +508,7 @@ class SettingsWindow:
                 bg=bg_hex, fg=fg_hex, width=3, relief="solid", bd=1, cursor="hand2"
             )
             chip.pack(side="left", padx=(0, 5))
+            self._preset_chips.append((pkey, chip))
             lbl_name = tk.Label(
                 top_row, text=plabel, font=("Segoe UI", 8, "bold"),
                 bg=self.subcard_color, fg=self.text_color, anchor="w", cursor="hand2"
@@ -540,7 +549,7 @@ class SettingsWindow:
         tk.Label(sci_frame, text="Color Model:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.sub_color).pack(side="left", padx=(0, 4))
         cb_sci = ttk.Combobox(sci_frame, textvariable=self.var_color_science, values=["classic", "bradford", "cam16_hk"], state="readonly", width=10)
         cb_sci.pack(side="left")
-        cb_sci.bind("<<ComboboxSelected>>", lambda _e: self._schedule_live_preview())
+        cb_sci.bind("<<ComboboxSelected>>", lambda _e: (self._refresh_preset_chips(), self._schedule_live_preview()))
 
         # Spatial Shaders Strip (Phase 3 DX11 HLSL)
         shader_bar = tk.Frame(
@@ -562,7 +571,13 @@ class SettingsWindow:
         tk.Checkbutton(
             shader_bar, text="Live DX11 Overlay", variable=self.var_shader_compositor,
             bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
+            command=self._refresh_status_header,
         ).pack(side="left")
+        self.lbl_dx11_pill = tk.Label(
+            shader_bar, text="HLSL 5.0", font=("Segoe UI", 7, "bold"),
+            bg="#E4DCCE", fg=self.accent_color, padx=6, pady=1,
+        )
+        self.lbl_dx11_pill.pack(side="right")
 
         # Split Studio Body: Left = Sliders, Right = Live Reading Preview & Telemetry
         split = tk.Frame(parent, bg=self.card_color)
@@ -651,6 +666,25 @@ class SettingsWindow:
 
         self._highlight_preset_card()
         self._update_ergonomics_card()
+
+    def _chip_colors_for_preset(self, pkey: str, sci: str) -> tuple[str, str]:
+        try:
+            pm = (
+                self._compute_current_matrix()
+                if pkey == "custom"
+                else color_matrix.preset("paper" if pkey == "auto" else pkey, color_science=sci)
+            )
+            bg_hex = _rgb_to_hex(color_matrix.apply_matrix(pm, (1.0, 1.0, 1.0)))
+            fg_hex = _rgb_to_hex(color_matrix.apply_matrix(pm, (0.08, 0.08, 0.08)))
+            return bg_hex, fg_hex
+        except Exception:
+            return "#EDE2D0", "#1E1915"
+
+    def _refresh_preset_chips(self):
+        sci = self.var_color_science.get() or "classic"
+        for pkey, chip in getattr(self, "_preset_chips", []):
+            bg_hex, fg_hex = self._chip_colors_for_preset(pkey, sci)
+            chip.config(bg=bg_hex, fg=fg_hex)
 
     def _highlight_preset_card(self):
         cur = self.var_preset.get()
@@ -804,6 +838,21 @@ class SettingsWindow:
                 desaturation=float(self.var_desat.get()) / 100.0,
                 black_floor=float(self.var_floor.get()) / 100.0,
                 white_ceiling=float(self.var_ceiling.get()) / 100.0,
+            )
+        elif p == "auto":
+            sim_cfg = dict(self.cfg)
+            if hasattr(self, "var_solar_circadian"):
+                sim_cfg["solar_circadian"] = bool(self.var_solar_circadian.get())
+                sim_cfg["circadian_continuous"] = bool(self.var_circadian_continuous.get())
+                sim_cfg["bedtime_hour"] = int(self.var_bedtime.get())
+                sim_cfg["melanopic_guard"] = bool(self.var_mel_guard.get())
+                sim_cfg["night_dim_matrix"] = bool(self.var_night_dim.get())
+            c_st = circadian.circadian_state(cfg=sim_cfg)
+            return color_matrix.adaptive_paper_matrix(
+                c_st["night_blend"],
+                color_science=sci,
+                night_dim_matrix=bool(sim_cfg.get("night_dim_matrix", False)),
+                melatonin_blend=c_st.get("melatonin_blend", 0.0),
             )
         elif p == "eink":
             return color_matrix.preset("eink", color_science=sci)
@@ -1009,11 +1058,19 @@ class SettingsWindow:
         sub_hours = tk.Frame(bri_card, bg=self.subcard_color)
         sub_hours.pack(fill="x", pady=(4, 2))
         tk.Label(sub_hours, text="Night:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
-        tk.Spinbox(sub_hours, from_=0, to=23, width=3, textvariable=self.var_start_hour, command=self._draw_circadian_curve).pack(side="left", padx=(3, 10))
-        tk.Label(sub_hours, text="End:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
-        tk.Spinbox(sub_hours, from_=0, to=23, width=3, textvariable=self.var_end_hour, command=self._draw_circadian_curve).pack(side="left", padx=(3, 10))
-        tk.Label(sub_hours, text="Bedtime:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
-        tk.Spinbox(sub_hours, from_=0, to=23, width=3, textvariable=self.var_bedtime, command=self._draw_circadian_curve).pack(side="left", padx=(3, 10))
+        for var_h in (self.var_start_hour, self.var_end_hour, self.var_bedtime):
+            sb = tk.Spinbox(
+                sub_hours, from_=0, to=23, width=3, textvariable=var_h,
+                bg=self.card_color, relief="solid", bd=1,
+                command=self._draw_circadian_curve,
+            )
+            sb.pack(side="left", padx=(3, 10))
+            sb.bind("<FocusOut>", lambda _e: self._draw_circadian_curve())
+            sb.bind("<Return>", lambda _e: self._draw_circadian_curve())
+            if var_h is self.var_start_hour:
+                tk.Label(sub_hours, text="End:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
+            elif var_h is self.var_end_hour:
+                tk.Label(sub_hours, text="Bedtime:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
         tk.Label(sub_hours, text="Lat / Lon:", bg=self.subcard_color, font=("Segoe UI", 8, "bold")).pack(side="left")
         tk.Entry(sub_hours, textvariable=self.var_lat, width=7, bg=self.card_color, relief="solid", bd=1).pack(side="left", padx=3)
         tk.Entry(sub_hours, textvariable=self.var_lon, width=7, bg=self.card_color, relief="solid", bd=1).pack(side="left", padx=3)
@@ -1249,24 +1306,35 @@ class SettingsWindow:
         geom_card = self._section_card(parent, "Ocular Irradiance Geometry, CIE 203 Age & PWM Floor")
         geom_row = tk.Frame(geom_card, bg=self.subcard_color)
         geom_row.pack(fill="x")
-        tk.Label(geom_row, text="Dist (cm):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
-        tk.Spinbox(geom_row, from_=30, to=150, width=4, textvariable=self.var_view_dist, command=self._update_ergonomics_card).pack(side="left", padx=(4, 10))
-        tk.Label(geom_row, text="Diag (in):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
-        tk.Spinbox(geom_row, from_=10, to=65, width=5, textvariable=self.var_diag_in, command=self._update_ergonomics_card).pack(side="left", padx=(4, 10))
-        tk.Label(geom_row, text="Age (CIE 203):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
-        tk.Spinbox(geom_row, from_=5, to=100, width=4, textvariable=self.var_observer_age, command=self._update_ergonomics_card).pack(side="left", padx=(4, 10))
-        tk.Label(geom_row, text="PWM Floor %:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
-        tk.Spinbox(geom_row, from_=0, to=80, increment=5, width=4, textvariable=self.var_pwm_floor).pack(side="left", padx=(4, 0))
+        for lbl_txt, lo, hi, inc, w, var_obj, cmd_fn in (
+            ("Dist (cm):", 30, 150, 5, 4, self.var_view_dist, self._update_ergonomics_card),
+            ("Diag (in):", 10, 65, 1, 5, self.var_diag_in, self._update_ergonomics_card),
+            ("Age (CIE 203):", 5, 100, 1, 4, self.var_observer_age, self._update_ergonomics_card),
+            ("PWM Floor %:", 0, 80, 5, 4, self.var_pwm_floor, None),
+        ):
+            tk.Label(geom_row, text=lbl_txt, font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
+            sb = tk.Spinbox(
+                geom_row, from_=lo, to=hi, increment=inc, width=w,
+                textvariable=var_obj, bg=self.card_color, relief="solid", bd=1,
+                command=cmd_fn,
+            )
+            sb.pack(side="left", padx=(4, 10 if cmd_fn else 0))
+            if cmd_fn:
+                sb.bind("<FocusOut>", lambda _e, fn=cmd_fn: fn())
+                sb.bind("<Return>", lambda _e, fn=cmd_fn: fn())
 
         ocular_row = tk.Frame(geom_card, bg=self.subcard_color)
         ocular_row.pack(fill="x", pady=(8, 0))
         tk.Checkbutton(
             ocular_row, text="Contactless Ocular Telemetry (11.7mm Iris + EAR)",
             variable=self.var_ocular_telemetry, bg=self.subcard_color, activebackground=self.subcard_color,
-            font=("Segoe UI", 8, "bold")
+            font=("Segoe UI", 8, "bold"), command=self._refresh_status_header,
         ).pack(side="left")
         tk.Label(ocular_row, text="Prox <cm:", font=("Segoe UI", 8), bg=self.subcard_color).pack(side="left", padx=(8, 2))
-        tk.Spinbox(ocular_row, from_=25, to=70, increment=5, width=3, textvariable=self.var_ocular_prox).pack(side="left")
+        tk.Spinbox(
+            ocular_row, from_=25, to=70, increment=5, width=3,
+            textvariable=self.var_ocular_prox, bg=self.card_color, relief="solid", bd=1,
+        ).pack(side="left")
         tk.Button(
             ocular_row, text="Probe / Demo", font=("Segoe UI", 8, "bold"), bg="#DFD6C6", fg=self.text_color,
             relief="flat", padx=8, pady=2, cursor="hand2", command=self._probe_ocular_async
@@ -1584,6 +1652,9 @@ class SettingsWindow:
         if hasattr(self, "lbl_diag_summary"):
             self.lbl_diag_summary.config(text="Collecting Windows display diagnostics...")
         fallback_preset = self.var_preset.get()
+        view_dist = float(self.var_view_dist.get() if hasattr(self, "var_view_dist") else 60)
+        diag_in = float(self.var_diag_in.get() if hasattr(self, "var_diag_in") else 24.0)
+        cfg_snap = dict(self.cfg)
 
         def _worker():
             lines = []
@@ -1609,9 +1680,23 @@ class SettingsWindow:
                     if sp.get("supported")
                     else f"DirectX 11 Shader: {sp.get('error', 'unavailable')}"
                 )
-                pg = pattern_glare.measure_desktop_pattern_glare()
+                pg = pattern_glare.measure_desktop_pattern_glare(
+                    viewing_distance_cm=view_dist,
+                    screen_diagonal_in=diag_in,
+                )
                 if pg:
                     lines.append(f"Pattern Glare (1-4 cpd): index={pg['pattern_glare_index']} ({pg['risk_level']}, peak={pg['peak_cpd']} cpd)")
+                cs = circadian.circadian_state(cfg=cfg_snap, ode_state=j.get("ode_state"))
+                if cs.get("model") == "dynamical" and isinstance(cs.get("ode"), dict):
+                    lines.append(
+                        f"Circadian ODE (FJK99+Komal): DLMO={cs['ode'].get('dlmo_hour')}h | KomalGate={cs['ode'].get('komal_daytime_gate_active')}"
+                    )
+                else:
+                    lines.append(f"Circadian Model: {cs.get('model')} | SolarElev={cs.get('solar_elevation_deg')} deg ({cs.get('solar_phase')})")
+                oc = ocular.status()
+                lines.append(
+                    f"Ocular Telemetry: Cameras={oc.get('camera_count')} | OpenCV={oc.get('cv2_backend_available')} | PWM Floor={cfg_snap.get('monitor_pwm_safe_floor', 20)}%"
+                )
             except Exception as exc:
                 lines.append(f"Diagnostics error: {exc}")
             summary = "\n".join(lines)

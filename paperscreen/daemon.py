@@ -235,8 +235,10 @@ class Daemon:
         self._apl_ema: float = 0.5
         self._last_apl_check: float = 0.0
         self._glare_scale: float = 1.0
+        self._glare_damp: float = 0.0
         self._last_glare_check: float = 0.0
         self._pwm_scale: float = 1.0
+        self._effective_view_dist: float = 60.0
         self._last_vcp_kelvin: Optional[int] = None
         self._ode_state: Optional[dict] = None
         self._last_ode_ts: float = 0.0
@@ -442,22 +444,31 @@ class Daemon:
 
     # ---------------- hotkey & menu handling ----------------
 
+    def _apply_active_transform(
+        self,
+        cfg: dict,
+        target: color_matrix.Matrix,
+        view_dist_cm: float,
+        glare_damp: float,
+    ) -> None:
+        """Apply active color transform cleanly via DX11 Shader Overlay OR Magnification API."""
+        self._sync_shader_compositor(cfg, target, view_dist_cm, glare_damp, active=True)
+        if self._dx11_overlay is not None and self._dx11_overlay.is_running:
+            try:
+                winlib.mag_set_color_effect(color_matrix.identity())
+            except Exception:
+                pass
+        else:
+            _lerp_apply(target)
+
     def turn_on(self, preset: Optional[str] = None) -> None:
         """Explicitly activate paper mode (deterministic, no race conditions)."""
         j = signals.load()
         cfg = config.load()
         p = preset or j.get("preset") or cfg.get("preset", "paper")
-        c_state = circadian.circadian_state(cfg=cfg)
+        ode_now = self._step_persistent_ode(cfg, time.time(), config.is_night())
+        c_state = circadian.circadian_state(cfg=cfg, ode_state=ode_now)
         night = c_state["is_night"] if cfg.get("solar_circadian") else config.is_night()
-        target = matrix_for(
-            p, night, cfg=cfg,
-            night_blend=c_state["night_blend"],
-            melatonin_blend=c_state.get("melatonin_blend", 0.0),
-        )
-        signals.update(active=True, preset=p, status="ready", preview_matrix=None)
-        _lerp_apply(target)
-        self.current_preset, self.current_night = p, night
-        self.last_matrix = target
         if p == "auto" and cfg.get("circadian_continuous", True):
             level = c_state["target_backlight"]
         else:
@@ -465,19 +476,21 @@ class Daemon:
         hw_level, pwm_scale = backlight.resolve_pwm_safe_split(level, cfg.get("monitor_pwm_safe_floor", 20))
         self._pwm_scale = pwm_scale
         self.last_circadian_backlight = level
+        target = matrix_for(
+            p, night, cfg=cfg,
+            night_blend=c_state["night_blend"],
+            melatonin_blend=c_state.get("melatonin_blend", 0.0),
+            pwm_scale=pwm_scale,
+        )
+        signals.update(active=True, preset=p, status="ready", preview_matrix=None)
+        eff_dist = float(cfg.get("viewing_distance_cm", 60))
+        self._apply_active_transform(cfg, target, eff_dist, self._glare_damp)
+        self.current_preset, self.current_night = p, night
+        self.last_matrix = target
         try:
             backlight.set_brightness(hw_level, offsets=cfg.get("monitor_offsets"))
         except Exception as exc:
             logger.debug(f"turn_on backlight set: {exc}", exc)
-        if pwm_scale < 0.999:
-            target = matrix_for(
-                p, night, cfg=cfg,
-                night_blend=c_state["night_blend"],
-                melatonin_blend=c_state.get("melatonin_blend", 0.0),
-                pwm_scale=pwm_scale,
-            )
-            _lerp_apply(target)
-            self.last_matrix = target
         self._sync_hardware_rgb(p, cfg, c_state)
         if cfg.get("grayscale_smoothing"):
             try:
@@ -540,8 +553,10 @@ class Daemon:
             next_preset = CYCLE_PRESETS[0]
         signals.update(active=True, preset=next_preset)
         cfg = config.load()
-        _lerp_apply(matrix_for(next_preset, config.is_night(), cfg=cfg))
+        target = matrix_for(next_preset, config.is_night(), cfg=cfg, pwm_scale=self._pwm_scale)
+        self._apply_active_transform(cfg, target, float(cfg.get("viewing_distance_cm", 60)), self._glare_damp)
         self.current_preset = next_preset
+        self.last_matrix = target
         self._sync_hardware_rgb(next_preset, cfg)
         title = next_preset.replace("_", " ").title()
         if self.tray_icon:
@@ -566,7 +581,9 @@ class Daemon:
             j = signals.load()
             cfg = config.load()
             p = j.get("preset") or cfg["preset"]
-            _lerp_apply(matrix_for(p, config.is_night()))
+            target = matrix_for(p, config.is_night(), cfg=cfg, pwm_scale=self._pwm_scale)
+            self._apply_active_transform(cfg, target, self._effective_view_dist, self._glare_damp)
+            self.last_matrix = target
 
         elif cmd_id in (
             tray.CMD_PRESET_PAPER,
@@ -595,8 +612,10 @@ class Daemon:
             new_preset = mapping[cmd_id]
             signals.update(active=True, preset=new_preset)
             cfg = config.load()
-            _lerp_apply(matrix_for(new_preset, config.is_night(), cfg=cfg))
+            target = matrix_for(new_preset, config.is_night(), cfg=cfg, pwm_scale=self._pwm_scale)
+            self._apply_active_transform(cfg, target, self._effective_view_dist, self._glare_damp)
             self.current_preset = new_preset
+            self.last_matrix = target
             self._sync_hardware_rgb(new_preset, cfg)
             if self.tray_icon:
                 self.tray_icon.update_tooltip(f"PaperScreen - Active: {new_preset.title()}", active=True)
@@ -710,6 +729,25 @@ class Daemon:
                 st = "enabled" if cfg["melanopic_guard"] else "disabled"
                 self.tray_icon.show_balloon("PaperScreen Melatonin Guard", f"Brown 10-lux evening guard {st}.")
 
+        elif cmd_id == tray.CMD_GLARE_GUARD_TOGGLE:
+            cfg = config.load()
+            cfg["pattern_glare_guard"] = not cfg.get("pattern_glare_guard", False)
+            config.save(cfg)
+            if self.tray_icon:
+                st = "enabled" if cfg["pattern_glare_guard"] else "disabled"
+                self.tray_icon.show_balloon("PaperScreen Pattern Glare", f"Wilkins 3 cpd stripe guard {st}.")
+
+        elif cmd_id == tray.CMD_SHADER_TOGGLE:
+            cfg = config.load()
+            new_val = not cfg.get("shader_compositor", False)
+            cfg["shader_compositor"] = new_val
+            config.save(cfg)
+            cur_m = self.last_matrix if isinstance(self.last_matrix, tuple) else matrix_for(self.current_preset or "paper", False, cfg=cfg)
+            self._apply_active_transform(cfg, cur_m, self._effective_view_dist, self._glare_damp)
+            if self.tray_icon:
+                st = "enabled" if new_val else "disabled"
+                self.tray_icon.show_balloon("PaperScreen DX11 Shaders", f"DirectX 11 spatial shader overlay {st}.")
+
         elif cmd_id == tray.CMD_SETTINGS:
             target_args = ["settings"] if getattr(sys, "frozen", False) else ["paperscreen", "settings"]
             pid = spawn.start_detached(target_args)
@@ -738,6 +776,9 @@ class Daemon:
 
         elif cmd_id == tray.CMD_SESSION_LOCK:
             self.session_locked = True
+            if self._dx11_overlay is not None:
+                self._dx11_overlay.stop()
+                self._dx11_overlay = None
             logger.info("Workstation locked: resetting display matrix to identity")
             try:
                 winlib.mag_set_color_effect(color_matrix.identity())
@@ -752,8 +793,10 @@ class Daemon:
                 cfg = config.load()
                 preset = j.get("preset") or cfg["preset"]
                 night = config.is_night()
-                _lerp_apply(matrix_for(preset, night))
+                target = matrix_for(preset, night, cfg=cfg, pwm_scale=self._pwm_scale)
+                self._apply_active_transform(cfg, target, self._effective_view_dist, self._glare_damp)
                 self.current_preset, self.current_night = preset, night
+                self.last_matrix = target
 
         elif cmd_id == tray.CMD_LIVE_PREVIEW:
             # Live tuning preview from settings GUI dialog
@@ -761,7 +804,19 @@ class Daemon:
             live_m = j.get("preview_matrix")
             if live_m:
                 try:
-                    winlib.mag_set_color_effect(live_m)
+                    if self._dx11_overlay is not None and self._dx11_overlay.is_running:
+                        cfg = config.load()
+                        params = shader_engine.build_shader_params(
+                            live_m,
+                            viewing_distance_cm=self._effective_view_dist,
+                            screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
+                            lca_blue_defocus=bool(cfg.get("lca_blue_defocus", False)),
+                            pattern_glare_damp=self._glare_damp,
+                            smart_document_dark=bool(cfg.get("smart_document_dark", False)),
+                        )
+                        self._dx11_overlay.update_params(params)
+                    else:
+                        winlib.mag_set_color_effect(live_m)
                     self.last_matrix = live_m
                 except Exception as exc:
                     logger.debug(f"Live preview matrix apply failed: {exc}")
@@ -917,6 +972,7 @@ class Daemon:
 
                     # Closed-loop Ocular Bio-Metrics (feeds live measured distance_cm into glare & shader)
                     eff_view_dist = self._sync_ocular_closed_loop(cfg, j, now)
+                    self._effective_view_dist = eff_view_dist
 
                     # Optional Content-Adaptive APL Glare Guard (samples pre-filter desktop luminance ~1 Hz)
                     apl_scale = 1.0
@@ -946,9 +1002,11 @@ class Daemon:
                                 self._glare_scale = 1.0
                         if self._glare_scale < 0.999:
                             glare_damp = min(0.35, round((1.0 - self._glare_scale) * 2.0, 3))
+                        self._glare_damp = glare_damp
                         apl_scale = round(min(1.0, apl_scale * self._glare_scale), 2)
                     else:
                         self._glare_scale = 1.0
+                        self._glare_damp = 0.0
 
                     # Integrated 20-20-20 + Blink-Reset Break Scheduler (defers during fullscreen/presentation)
                     if cfg.get("breaks_enabled", True) and not self._is_standalone_breaks_running():
@@ -1026,12 +1084,20 @@ class Daemon:
                         apl_scale=apl_scale,
                         pwm_scale=self._pwm_scale,
                     )
-                    if target != self.last_matrix:
-                        if not (self._dx11_overlay and self._dx11_overlay.is_running):
-                            _lerp_apply(target)
-                        else:
-                            # Keep Magnification identity underneath when DX11 overlay applies the transform
+                    was_overlay = bool(self._dx11_overlay and self._dx11_overlay.is_running)
+                    self._sync_shader_compositor(cfg, target, eff_view_dist, glare_damp, active=True)
+                    now_overlay = bool(self._dx11_overlay and self._dx11_overlay.is_running)
+                    matrix_changed = (target != self.last_matrix)
+
+                    if now_overlay and not was_overlay:
+                        try:
                             winlib.mag_set_color_effect(color_matrix.identity())
+                        except Exception:
+                            pass
+                    elif not now_overlay and (matrix_changed or was_overlay):
+                        _lerp_apply(target)
+
+                    if matrix_changed or (was_overlay != now_overlay):
                         self.current_preset, self.current_night = effective_preset, night
                         self.last_matrix = target
                         self._sync_hardware_rgb(effective_preset, cfg, c_state)
@@ -1042,7 +1108,6 @@ class Daemon:
                         )
                         if self.tray_icon:
                             self.tray_icon.update_tooltip(f"PaperScreen - Active: {effective_preset.title()}", active=True)
-                    self._sync_shader_compositor(cfg, target, eff_view_dist, glare_damp, active=True)
 
                 # Efficient message wait: sleeps up to 500ms, or wakes instantly when a message arrives
                 u32 = winlib.user32()

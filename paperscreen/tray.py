@@ -108,6 +108,8 @@ CMD_AMBIENT_CHECK = 1053
 CMD_APL_TOGGLE = 1054
 CMD_VCP_RGB_TOGGLE = 1055
 CMD_MEL_GUARD_TOGGLE = 1056
+CMD_GLARE_GUARD_TOGGLE = 1057
+CMD_SHADER_TOGGLE = 1058
 CMD_SETTINGS = 1060
 CMD_SESSION_LOCK = 1080
 CMD_SESSION_UNLOCK = 1081
@@ -463,10 +465,15 @@ class SystemTray:
         h_ergo = u32.CreatePopupMenu()
         mel_on = cfg.get("melanopic_guard", True)
         apl_on = cfg.get("content_adaptive_dimming", False)
+        pg_on = cfg.get("pattern_glare_guard", False)
         vcp_on = cfg.get("hardware_rgb_gain", False)
+        sh_on = cfg.get("shader_compositor", False)
         u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if mel_on else 0), CMD_MEL_GUARD_TOGGLE, "Brown 10-lux Melatonin Guard")
         u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if apl_on else 0), CMD_APL_TOGGLE, "Content Glare Guard (APL)")
+        u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if pg_on else 0), CMD_GLARE_GUARD_TOGGLE, "Wilkins Pattern Glare Guard (3 cpd)")
         u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if vcp_on else 0), CMD_VCP_RGB_TOGGLE, "Hardware Monitor RGB Gain (VCP)")
+        u32.AppendMenuW(h_ergo, MF_SEPARATOR, 0, None)
+        u32.AppendMenuW(h_ergo, MF_STRING | (MF_CHECKED if sh_on else 0), CMD_SHADER_TOGGLE, "DX11 Spatial Shader Overlay")
         u32.AppendMenuW(h_menu, MF_POPUP, h_ergo, "Adaptive Ergonomics")
 
         u32.AppendMenuW(h_menu, MF_SEPARATOR, 0, None)
@@ -586,6 +593,8 @@ __all__ = [
     "CMD_APL_TOGGLE",
     "CMD_VCP_RGB_TOGGLE",
     "CMD_MEL_GUARD_TOGGLE",
+    "CMD_GLARE_GUARD_TOGGLE",
+    "CMD_SHADER_TOGGLE",
     "CMD_SETTINGS",
     "CMD_SESSION_LOCK",
     "CMD_SESSION_UNLOCK",

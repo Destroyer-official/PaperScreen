@@ -1008,6 +1008,78 @@ class Phase2Through4ClosedLoopTests(unittest.TestCase):
             del root
             gc.collect()
 
+    def test_tray_new_toggles_and_cli_config_break_log_flags(self):
+        with patch.object(signals, "config_dir", return_value=self.tmpdir.name), \
+             patch.object(config, "config_dir", return_value=self.tmpdir.name):
+            signals.clear()
+            d = daemon.Daemon()
+            d.tray_icon = MagicMock()
+            d.current_preset = "paper"
+
+            with patch("paperscreen.winlib.mag_set_color_effect"):
+                d.handle_menu_command(tray.CMD_GLARE_GUARD_TOGGLE)
+                self.assertTrue(config.load()["pattern_glare_guard"])
+                with patch.object(d, "_apply_active_transform") as mock_apply:
+                    d.handle_menu_command(tray.CMD_SHADER_TOGGLE)
+                    self.assertTrue(config.load()["shader_compositor"])
+                    mock_apply.assert_called_once()
+
+            # CLI config --get / --show, break --once, log --clear
+            buf_cfg = io.StringIO()
+            with patch("sys.stdout", buf_cfg):
+                rc_cfg = cli.main(["config", "--get", "color_science"])
+            self.assertEqual(rc_cfg, 0)
+            self.assertEqual(json.loads(buf_cfg.getvalue()), {"color_science": "classic"})
+
+            with patch("paperscreen.toasts.show", return_value=True) as mock_br:
+                rc_br = cli.main(["break", "--once"])
+            self.assertEqual(rc_br, 0)
+            mock_br.assert_called_once()
+
+            buf_log = io.StringIO()
+            with patch("paperscreen.logger.log_path", return_value=os.path.join(self.tmpdir.name, "ps.log")), \
+                 patch("sys.stdout", buf_log):
+                with open(os.path.join(self.tmpdir.name, "ps.log"), "w", encoding="utf-8") as lf:
+                    lf.write("old line\n")
+                rc_log = cli.main(["log", "--clear"])
+            self.assertEqual(rc_log, 0)
+            self.assertEqual(os.path.getsize(os.path.join(self.tmpdir.name, "ps.log")), 0)
+
+    def test_paper_engine_status_truthful_auto_ergonomics_and_studio_chips(self):
+        from paperscreen import paper_engine, settings_gui
+        import gc
+        import tkinter as tk
+
+        with patch.object(signals, "config_dir", return_value=self.tmpdir.name), \
+             patch.object(config, "config_dir", return_value=self.tmpdir.name):
+            signals.update(active=True, preset="auto", pid=os.getpid())
+            config.save({**config.DEFAULTS, "preset": "auto", "circadian_model": "dynamical"})
+            with patch("paperscreen.spawn.is_daemon_running", return_value=True), \
+                 patch("paperscreen.cleartype.status", return_value={"ok": True, "mode": "cleartype"}):
+                st = paper_engine.status()
+            self.assertTrue(st["engine_active"])
+            self.assertIsNotNone(st["ergonomics"])
+            self.assertEqual(st["circadian"]["model"], "dynamical")
+
+            root = tk.Tk()
+            root.withdraw()
+            app = settings_gui.SettingsWindow(root)
+            try:
+                app.select_preset("auto")
+                m_auto = app._compute_current_matrix()
+                self.assertEqual(len(m_auto), 5)
+                app.var_color_science.set("cam16_hk")
+                app._refresh_preset_chips()
+                paper_chip = next(ch for pk, ch in app._preset_chips if pk == "paper")
+                self.assertTrue(paper_chip.cget("bg").startswith("#"))
+            finally:
+                app.destroy()
+                del app
+                root.update()
+                root.destroy()
+                del root
+                gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

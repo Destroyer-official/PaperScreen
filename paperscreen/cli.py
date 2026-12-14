@@ -66,6 +66,7 @@ def main(argv=None) -> int:
     p_br.add_argument("--interval", type=int, default=None, help="minutes between breaks")
     p_br.add_argument("--duration", type=int, default=None, help="break length seconds")
     p_br.add_argument("--detached", action="store_true", help="run in background (toast reminders)")
+    p_br.add_argument("--once", action="store_true", help="emit one break reminder immediately and exit")
     p_br.add_argument("--console", action="store_true", help="console output instead of toasts")
     p_br.add_argument("--console-quiet", action="store_true", help=argparse.SUPPRESS)
 
@@ -115,6 +116,8 @@ def main(argv=None) -> int:
     p_auto.add_argument("--disable", action="store_true")
 
     p_cfg = sub.add_parser("config")
+    p_cfg.add_argument("--show", action="store_true", help="show current validated configuration JSON")
+    p_cfg.add_argument("--get", default=None, metavar="KEY", help="get a single configuration value")
     p_cfg.add_argument(
         "--set", action="append", default=None, metavar="KEY=VALUE",
         help="set config key (repeatable), then show config",
@@ -128,6 +131,7 @@ def main(argv=None) -> int:
 
     p_log = sub.add_parser("log", help="view recent PaperScreen logs")
     p_log.add_argument("-n", "--lines", type=int, default=30, help="number of lines to show")
+    p_log.add_argument("--clear", action="store_true", help="clear the log file")
 
     sub.add_parser("daemon", help=argparse.SUPPRESS)
 
@@ -212,6 +216,13 @@ def main(argv=None) -> int:
                 if isinstance(cfg[k], str) and cfg[k].lower() in ("true", "false"):
                     cfg[k] = cfg[k].lower() == "true"
             config.save(cfg)
+        if getattr(args, "get", None):
+            k = args.get
+            if k not in config.DEFAULTS:
+                print(f"unknown key {k!r}; valid: {sorted(config.DEFAULTS)}", file=sys.stderr)
+                return 2
+            _print({k: config.load().get(k)})
+            return 0
         _print(config.load())
         return 0
 
@@ -219,6 +230,11 @@ def main(argv=None) -> int:
         cfg = config.load()
         interval = args.interval or cfg["break_interval_minutes"]
         duration = args.duration or cfg["break_duration_seconds"]
+        if getattr(args, "once", False):
+            console_mode = args.console and not getattr(args, "console_quiet", False)
+            breaks._notify(0, console_mode, blink_prompts=bool(cfg.get("break_blink_prompts", True)))
+            breaks.record_event("prompted")
+            return 0
         if args.detached:
             rc = breaks.run_detached(interval, duration)
             print(
@@ -356,6 +372,16 @@ def main(argv=None) -> int:
 
     if args.command == "log":
         path = logger.log_path()
+        if getattr(args, "clear", False):
+            try:
+                if os.path.isfile(path):
+                    with open(path, "w", encoding="utf-8") as _:
+                        pass
+                print(f"Cleared log file: {path}")
+                return 0
+            except OSError as exc:
+                print(f"Failed to clear log: {exc}", file=sys.stderr)
+                return 1
         if not os.path.isfile(path):
             print(f"No log file found at {path}")
             return 0

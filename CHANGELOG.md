@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [1.1.0] - 2026-12-14
 
 ### Added
 - **CIE 1931 Colorimetry, Bradford CAT, APCA (WCAG 3.0), & CIE S 026 Metrics** (`color_matrix.py`): Added Planckian/Daylight locus `cct_to_xy`, gamma-calibrated 3x3 Bradford Chromatic Adaptation (`color_science="bradford"`), APCA `0.0.98G-4g` contrast & halation grading, and CIE S 026 sRGB `melanopic_der` telemetry.

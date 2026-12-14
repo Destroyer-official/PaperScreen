@@ -224,3 +224,22 @@ Configuration is stored in `%APPDATA%\PaperScreen\config.json`:
   "utc_offset_hours": null
 }
 ```
+
+---
+
+## 7. Next-Gen Vision Science & GPU Modules
+
+### CIECAM16 Helmholtz–Kohlrausch & CIE 203 Observer Age (`color_matrix.py`)
+- **`cam16_hk`** computes XYZ-D65 -> CAM16 cone responses & H–K $J_{hk}$ brightness adaptation so saturated warm text keeps natural apparent luminance.
+- **CIE 203 / Pokorny lens density**: `age_melanopic_correction(age)` scales effective retinal mEDI around the 32-year CIE standard observer ($< 0.90\times$ at age $\ge 65$).
+
+### Dynamical FJK99 + Komal (*Nature* 2026) Circadian ODE (`circadian.py`, `daemon.py`)
+- Integrates retinal light adaptation $n$ (Process L) and master pacemaker coordinates $(x, x_c)$ (Process P) via 4th-order Runge–Kutta, applying Komal et al. (*Nature* 2026) daytime ipRGC depolarization-block gating (`0.20x` drive when subjective day $x > 0 \land n \ge 0.35$) and St. Hilaire Hill melatonin suppression ($I_{50} = 25\text{ lx}$). Persisted across daemon ticks in `state.json` (`ode_state`).
+
+### DirectX 11 HLSL Spatial Pipeline & Wilkins Pattern Glare (`shader_engine.py`, `pattern_glare.py`)
+- Pure-Python Cooley–Tukey radix-2 FFT scores desktop row luminance around Wilkins' aversive `1.0–4.5 cpd` (`~3.0 cpd`) stripe peak using live `px_per_deg`.
+- `d3dcompiler_47.dll` compiles `vs_5_0`/`ps_5_0` shaders executed either offscreen (`GpuShaderProcessor`) or full-screen (`Dx11OverlayEngine`) via `IDXGIOutputDuplication` -> `IDXGISwapChain` protected by `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE = 0x11)`, with clean fallback to Magnification API when capture is denied or DRM/lock-screen active.
+
+### Contactless Ocular Telemetry & PWM Safe Floor (`ocular.py`, `backlight.py`)
+- **PWM Safe Floor (`monitor_pwm_safe_floor`)**: Splits low target brightness into hardware DDC/WMI $\ge \text{floor}$ + PWM-free matrix attenuation $\lambda$.
+- **11.7 mm Iris Perspective & EAR**: Computes viewing distance $D_{\text{cm}} = (f_{\text{px}} \cdot 11.7) / (10 \cdot w_{\text{iris,px}})$ and classifies complete vs. partial blinks (`BlinkCompletenessAnalyzer`), feeding live distance into glare/shader pipelines cleanly when opted in.

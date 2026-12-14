@@ -172,17 +172,33 @@ def status() -> dict:
     pid = journal.get("pid")
     active_preset = journal.get("preset")
     cfg = config.load()
+    c_state = circadian.circadian_state(cfg=cfg, ode_state=journal.get("ode_state"))
+    ocular_m = journal.get("ocular_metrics")
+    eff_dist = (
+        float(ocular_m["distance_cm"])
+        if isinstance(ocular_m, dict) and isinstance(ocular_m.get("distance_cm"), (int, float)) and cfg.get("ocular_telemetry")
+        else float(cfg.get("viewing_distance_cm", 60))
+    )
     ergonomics = None
     if bool(journal.get("active")) and daemon_running and active_preset:
         try:
             from . import daemon
-            m = daemon.matrix_for(active_preset, config.is_night(), cfg=cfg)
+            night = c_state["is_night"] if cfg.get("solar_circadian") else config.is_night()
+            bri = journal.get("backlight_level") or (c_state["target_backlight"] if active_preset == "auto" else cfg.get("backlight_day", 60))
+            _hw_lvl, pwm_scale = backlight.resolve_pwm_safe_split(int(bri), cfg.get("monitor_pwm_safe_floor", 20))
+            m = daemon.matrix_for(
+                active_preset,
+                night,
+                cfg=cfg,
+                night_blend=c_state["night_blend"],
+                melatonin_blend=c_state.get("melatonin_blend", 0.0),
+                pwm_scale=pwm_scale,
+            )
             ergonomics = color_matrix.analyze_matrix(m)
-            bri = journal.get("backlight_level") or cfg.get("backlight_day", 60)
             ergonomics["ocular_medi"] = color_matrix.estimate_ocular_medi(
                 m,
                 backlight_pct=float(bri),
-                viewing_distance_cm=float(cfg.get("viewing_distance_cm", 60)),
+                viewing_distance_cm=eff_dist,
                 screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
                 observer_age=int(cfg.get("observer_age", 32)),
             )
@@ -200,8 +216,8 @@ def status() -> dict:
         "shader_compositor": bool(cfg.get("shader_compositor", False)),
         "cleartype": cleartype.status(),
         "ergonomics": ergonomics,
-        "circadian": circadian.circadian_state(cfg=cfg, ode_state=journal.get("ode_state")),
-        "ocular": journal.get("ocular_metrics"),
+        "circadian": c_state,
+        "ocular": ocular_m,
         "break_stats": breaks.get_stats(),
     }
 

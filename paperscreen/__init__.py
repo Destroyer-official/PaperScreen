@@ -1,6 +1,6 @@
 """PaperScreen: make your Windows monitor feel like paper."""
 
-__version__ = "1.0.4"
+__version__ = "1.1.0"
 
 from . import backlight, circadian, cleartype, color_matrix, config, signals, winlib  # noqa: F401
 

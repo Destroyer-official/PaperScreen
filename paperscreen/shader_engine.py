@@ -840,6 +840,7 @@ class Dx11OverlayEngine:
         self._started_ok = False
         self._last_error: Optional[str] = None
         self._params: Optional[dict] = None
+        self._dirty: bool = False
         self._frames_presented: int = 0
         self._hwnd: int = 0
 
@@ -850,6 +851,7 @@ class Dx11OverlayEngine:
     def update_params(self, params: dict) -> None:
         with self._lock:
             self._params = dict(params)
+            self._dirty = True
 
     def pause(self, paused: bool) -> None:
         with self._lock:
@@ -920,6 +922,8 @@ class Dx11OverlayEngine:
         p_ps = ctypes.c_void_p()
         cb = ctypes.c_void_p()
         samp = ctypes.c_void_p()
+        cache_tex = ctypes.c_void_p()
+        cache_srv = ctypes.c_void_p()
         hwnd = wintypes.HWND(0)
 
         try:
@@ -1069,7 +1073,21 @@ class Dx11OverlayEngine:
                 ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_SAMPLER_DESC), ctypes.POINTER(ctypes.c_void_p)
             )(vt_d[23])(dev.value, ctypes.byref(samp_desc), ctypes.byref(samp))
 
+            # Cached desktop texture (BGRA8) so param/slider updates re-render even on idle desktop
+            c_desc = _D3D11_TEXTURE2D_DESC(w, h, 1, 1, 87, 1, 0, 0, 8, 0, 0)
+            hr_ct = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_TEXTURE2D_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+            )(vt_d[5])(dev.value, ctypes.byref(c_desc), None, ctypes.byref(cache_tex))
+            if hr_ct == 0 and cache_tex.value:
+                ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                )(vt_d[7])(dev.value, cache_tex.value, None, ctypes.byref(cache_srv))
+
             u32.ShowWindow(hwnd, 8)  # SW_SHOWNA
+            try:
+                u32.InvalidateRect(None, None, False)
+            except Exception:
+                pass
             self._started_ok = True
             self._ready.set()
 
@@ -1079,6 +1097,33 @@ class Dx11OverlayEngine:
             msg = wintypes.MSG()
             pmsg = ctypes.byref(msg)
             frame_info = _DXGI_OUTDUPL_FRAME_INFO()
+            has_cached_frame = False
+
+            def _render_srv(srv_val: int) -> None:
+                with self._lock:
+                    p_dict = dict(self._params or build_shader_params(color_matrix.identity(), w, h))
+                    self._dirty = False
+                p_dict["inv_size"] = (1.0 / float(w), 1.0 / float(h))
+                cb_m = _D3D11_MAPPED_SUBRESOURCE()
+                ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, wintypes.UINT, ctypes.POINTER(_D3D11_MAPPED_SUBRESOURCE)
+                )(vt_c[14])(ctx.value, cb.value, 0, 4, 0, ctypes.byref(cb_m))
+                if cb_m.pData:
+                    cb_bytes = _pack_cbuffer(p_dict)
+                    ctypes.memmove(cb_m.pData, cb_bytes, len(cb_bytes))
+                    ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[15])(ctx.value, cb.value, 0)
+
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT)(vt_c[24])(ctx.value, 4)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(_D3D11_VIEWPORT))(vt_c[44])(ctx.value, 1, ctypes.byref(vp))
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)(vt_c[33])(ctx.value, 1, (ctypes.c_void_p * 1)(bb_rtv.value), None)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[11])(ctx.value, p_vs.value, None, 0)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[9])(ctx.value, p_ps.value, None, 0)
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[16])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(cb.value))
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[8])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(srv_val))
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[10])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(samp.value))
+                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT)(vt_c[13])(ctx.value, 3, 0)
+                ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT, wintypes.UINT)(vt_sc[8])(swap.value, 1, 0)
+                self._frames_presented += 1
 
             while not self._stop.is_set():
                 while u32.PeekMessageW(pmsg, hwnd, 0, 0, 1):
@@ -1100,15 +1145,14 @@ class Dx11OverlayEngine:
 
                 DXGI_ERROR_WAIT_TIMEOUT = -2005270489  # 0x887A0027
                 if hr_acq == DXGI_ERROR_WAIT_TIMEOUT:
+                    if self._dirty and has_cached_frame and cache_srv.value:
+                        _render_srv(cache_srv.value)
                     continue
                 if hr_acq != 0:
                     self._last_error = f"AcquireNextFrame lost/denied (0x{hr_acq & 0xFFFFFFFF:08X})"
                     break
 
                 try:
-                    if frame_info.ProtectedContentMaskedOut:
-                        self.pause(True)
-                        continue
                     frame_tex = ctypes.c_void_p()
                     frame_srv = ctypes.c_void_p()
                     try:
@@ -1117,33 +1161,16 @@ class Dx11OverlayEngine:
                             ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
                         )(vt_res[0])(res_ptr.value, ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(frame_tex))
                         if hr_ft == 0 and frame_tex.value:
+                            if cache_tex.value:
+                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(vt_c[47])(
+                                    ctx.value, cache_tex.value, frame_tex.value
+                                )
+                                has_cached_frame = True
                             hr_srv = ctypes.WINFUNCTYPE(
                                 ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
                             )(vt_d[7])(dev.value, frame_tex.value, None, ctypes.byref(frame_srv))
                             if hr_srv == 0 and frame_srv.value:
-                                with self._lock:
-                                    p_dict = dict(self._params or build_shader_params(color_matrix.identity(), w, h))
-                                p_dict["inv_size"] = (1.0 / float(w), 1.0 / float(h))
-                                cb_m = _D3D11_MAPPED_SUBRESOURCE()
-                                ctypes.WINFUNCTYPE(
-                                    ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, wintypes.UINT, ctypes.POINTER(_D3D11_MAPPED_SUBRESOURCE)
-                                )(vt_c[14])(ctx.value, cb.value, 0, 4, 0, ctypes.byref(cb_m))
-                                if cb_m.pData:
-                                    cb_bytes = _pack_cbuffer(p_dict)
-                                    ctypes.memmove(cb_m.pData, cb_bytes, len(cb_bytes))
-                                    ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[15])(ctx.value, cb.value, 0)
-
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT)(vt_c[24])(ctx.value, 4)
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(_D3D11_VIEWPORT))(vt_c[44])(ctx.value, 1, ctypes.byref(vp))
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)(vt_c[33])(ctx.value, 1, (ctypes.c_void_p * 1)(bb_rtv.value), None)
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[11])(ctx.value, p_vs.value, None, 0)
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT)(vt_c[9])(ctx.value, p_ps.value, None, 0)
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[16])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(cb.value))
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[8])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(frame_srv.value))
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(vt_c[10])(ctx.value, 0, 1, (ctypes.c_void_p * 1)(samp.value))
-                                ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT, wintypes.UINT)(vt_c[13])(ctx.value, 3, 0)
-                                ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT, wintypes.UINT)(vt_sc[8])(swap.value, 1, 0)
-                                self._frames_presented += 1
+                                _render_srv(frame_srv.value)
                     finally:
                         _com_release(frame_srv.value)
                         _com_release(frame_tex.value)
@@ -1156,7 +1183,7 @@ class Dx11OverlayEngine:
         finally:
             self._started_ok = False
             self._ready.set()
-            for obj in (samp, cb, p_ps, p_vs, bb_rtv, bb_tex, swap, dupl, output1, output, factory2, adapter, dxgi_dev, ctx, dev):
+            for obj in (cache_srv, cache_tex, samp, cb, p_ps, p_vs, bb_rtv, bb_tex, swap, dupl, output1, output, factory2, adapter, dxgi_dev, ctx, dev):
                 _com_release(obj.value)
             if hwnd:
                 try:
