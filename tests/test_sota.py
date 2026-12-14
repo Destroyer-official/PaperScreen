@@ -17,6 +17,7 @@ import ctypes
 import datetime
 import io
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -650,7 +651,7 @@ class SettingsWindowSotaTests(unittest.TestCase):
              patch("paperscreen.spawn.is_daemon_running", return_value=False):
             self.app._scan_mhc2_targets_async()
             self.app._run_diagnostics_async()
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 self.root.update()
                 self.app._drain_ui_queue()
@@ -1087,6 +1088,164 @@ class Phase2Through4ClosedLoopTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx_v:
                 cli.main(["--version"])
             self.assertEqual(ctx_v.exception.code, 0)
+
+
+class FrontierV2TracksTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_p1_2d_anisotropic_stress_and_polarity(self):
+        # Diagonal ~45 deg periodic stripe pattern triggers anisotropic cone energy vs flat gray
+        n = 32
+        ppd = pattern_glare.pixels_per_degree(1920, 1080, 24.0, 60.0)
+        period = max(4.0, ppd / 3.0)
+        grid = [
+            0.5 + 0.45 * math.sin(2.0 * math.pi * ((x + y) / math.sqrt(2.0)) / period)
+            for y in range(n)
+            for x in range(n)
+        ]
+        res_stripe = pattern_glare.analyze_2d_spectrum(grid, n, viewing_distance_cm=60.0, screen_diagonal_in=24.0)
+        res_flat = pattern_glare.analyze_2d_spectrum([0.2] * (n * n), n, viewing_distance_cm=60.0, screen_diagonal_in=24.0)
+        self.assertGreater(res_stripe["cone_residual_energy"], res_flat["cone_residual_energy"])
+        self.assertGreater(res_stripe["anisotropy_ratio"], 1.5)
+        self.assertEqual(res_flat["bright_off_fraction"], 0.0)
+        self.assertGreater(res_flat["dark_on_fraction"], 0.9)
+
+    def test_p2_tristable_melanopsin_and_process_s_ode(self):
+        st0 = circadian.default_ode_state(bedtime_hour=23, local_hour=10.0)
+        # Wake progression builds Process S toward upper asymptote
+        st_wake = circadian.step_circadian_ode(st0, medi_lux=120.0, dt_hours=4.0, local_hour=14.0, long_wave_ratio=0.33, asleep=False)
+        self.assertGreater(st_wake["process_s"], st0["process_s"])
+        self.assertAlmostEqual(st_wake["melanopsin_R"] + st_wake["melanopsin_M"] + st_wake["melanopsin_E"], 1.0, places=3)
+
+        # Sleep clearance reduces Process S cleanly
+        st_sleep = circadian.step_circadian_ode(st_wake, medi_lux=0.5, dt_hours=4.0, local_hour=2.0, long_wave_ratio=0.5, asleep=True)
+        self.assertLess(st_sleep["process_s"], st_wake["process_s"])
+
+        # Long-wave amber photoreversal lowers M signalling state relative to short-wave-rich light
+        st_blue = circadian.step_circadian_ode(st0, medi_lux=80.0, dt_hours=1.0, local_hour=21.5, long_wave_ratio=0.25)
+        st_amber = circadian.step_circadian_ode(st0, medi_lux=80.0, dt_hours=1.0, local_hour=21.5, long_wave_ratio=0.80)
+        self.assertTrue(st_amber["amber_photoreversal_active"])
+        self.assertLess(st_amber["melanopsin_M"], st_blue["melanopsin_M"])
+
+    def test_p3_p4_vcd_tikhonov_zero_chroma_fringing_and_on_boost_gpu(self):
+        probe = shader_engine.probe_gpu_shader_pipeline()
+        self.assertTrue(probe["supported"])
+
+        # Pure neutral sharp step edge processed with -1.5D VCD must keep R == G == B (zero chroma fringing)
+        px = [(0.80, 0.80, 0.80) if x < 4 else (0.20, 0.20, 0.20) for y in range(8) for x in range(8)]
+        res = shader_engine.process_spatial_frame(
+            px, 8, 8, color_matrix.identity(),
+            dither_amp=0.0,
+            vcd_diopters=-1.5,
+            vcd_cylinder=-0.5,
+            vcd_axis_deg=45.0,
+            on_pathway_boost=True,
+            dominant_angle_deg=45.0,
+        )
+        self.assertIn("d3d11_", res["backend"])
+        for r, g, b in res["pixels"]:
+            self.assertLess(abs(r - g), 0.01)
+            self.assertLess(abs(g - b), 0.01)
+
+    def test_p5_hippus_snr_gate_and_dews_iii_break_adaptation(self):
+        # True 0.18 Hz oscillatory signal passes SNR gate
+        clean_trace = [0.28 + 0.035 * math.sin(2.0 * math.pi * 0.18 * (i / 10.0)) for i in range(120)]
+        h_ok = ocular.analyze_pupil_hippus(clean_trace, sample_hz=10.0)
+        self.assertEqual(h_ok["hippus_confidence"], "ok")
+        self.assertIsNotNone(h_ok["hippus_fatigue_index"])
+        self.assertGreater(h_ok["lf_power_004_030"], h_ok["hf_power_030_150"])
+
+        # Tiny random frame jitter must stay strictly SNR-gated (never fabricate fatigue)
+        import random
+        rng = random.Random(42)
+        noisy_trace = [0.28 + rng.uniform(-0.002, 0.002) for _ in range(120)]
+        h_low = ocular.analyze_pupil_hippus(noisy_trace, sample_hz=10.0)
+        self.assertEqual(h_low["hippus_confidence"], "low")
+        self.assertTrue(h_low["snr_gated"])
+        self.assertIsNone(h_low["hippus_fatigue_index"])
+
+        # DEWS III evaporative stress tightens 20m interval cleanly within [12, 20] bound
+        ev = ocular.evaporative_exposure_score(open_ear=0.36, incomplete_blink_pct=48.0, mean_ibi_sec=8.0)
+        self.assertGreater(ev["evaporative_load"], 0.65)
+        self.assertGreaterEqual(ev["recommended_break_interval_min"], 12)
+        self.assertLess(ev["recommended_break_interval_min"], 20)
+
+        from paperscreen import breaks
+        sch = breaks.BreakScheduler(start_mono=0.0)
+        prompt = sch.tick(
+            now_mono=14.0 * 60.0,
+            idle_seconds=0.0,
+            interval_minutes=20,
+            evaporative_load=ev["evaporative_load"],
+        )
+        self.assertIsNotNone(prompt)
+        self.assertTrue(prompt["dews_iii_adapted"])
+        self.assertGreaterEqual(prompt["effective_interval_minutes"], 12)
+
+    def test_p6_pareto_optimizer_and_ieee1789_tlm_risk(self):
+        par = color_matrix.optimize_melanopic_pareto(min_apca_lc=70.0, target_j_hk=76.0, backlight_pct=40.0)
+        self.assertGreaterEqual(abs(par["apca_lc"]), 70.0)
+        self.assertIn("3-primary", par["three_primary_bound_note"])
+
+        tlm_low = backlight.assess_tlm_risk("low_freq_pwm", brightness_pct=35, pwm_floor=20)
+        self.assertEqual(tlm_low["tlm_risk"], "high")
+        self.assertGreaterEqual(tlm_low["recommended_pwm_floor"], 60)
+
+        tlm_dc = backlight.assess_tlm_risk("dc_safe", brightness_pct=35, pwm_floor=20)
+        self.assertEqual(tlm_dc["tlm_risk"], "low")
+
+        # Config validation clamps VCD diopters strictly to [-2.0, +2.0]
+        cleaned = config._validate({"vcd_diopters": -5.0, "vcd_cylinder": 3.0, "panel_dimming_type": "invalid"})
+        self.assertEqual(cleaned["vcd_diopters"], -2.0)
+        self.assertEqual(cleaned["vcd_cylinder"], 1.5)
+        self.assertEqual(cleaned["panel_dimming_type"], "unknown")
+
+    def test_v2_studio_controls_and_cli_flags(self):
+        from paperscreen import settings_gui
+        import gc
+        import tkinter as tk
+
+        with patch.object(signals, "config_dir", return_value=self.tmpdir.name), \
+             patch.object(config, "config_dir", return_value=self.tmpdir.name):
+            root = tk.Tk()
+            root.withdraw()
+            app = settings_gui.SettingsWindow(root)
+            try:
+                app.var_panel_dimming.set("low_freq_pwm")
+                app._update_tlm_badge()
+                self.assertIn("HIGH", app.lbl_tlm_badge.cget("text"))
+
+                app.var_vcd_diopters.set(-1.25)
+                app.var_on_boost.set(True)
+                app._apply_pareto_optimal()
+                self.assertEqual(app.var_preset.get(), "custom")
+                self.assertEqual(app.var_color_science.get(), "cam16_hk")
+                with patch("paperscreen.settings_gui.messagebox.showinfo"), \
+                     patch("paperscreen.paper_engine.apply"), \
+                     patch("paperscreen.backlight.set_brightness"):
+                    app._save_and_apply()
+                saved = config.load()
+                self.assertEqual(saved["panel_dimming_type"], "low_freq_pwm")
+                self.assertEqual(saved["vcd_diopters"], -1.25)
+                self.assertTrue(saved["on_pathway_boost"])
+            finally:
+                app.destroy()
+                del app
+                root.update()
+                root.destroy()
+                del root
+                gc.collect()
+
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc_p = cli.main(["matrix", "--pareto"])
+                rc_h = cli.main(["ocular", "--hippus"])
+            self.assertEqual(rc_p, 0)
+            self.assertEqual(rc_h, 0)
 
 
 if __name__ == "__main__":

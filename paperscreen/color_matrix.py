@@ -805,6 +805,95 @@ def estimate_ocular_medi(
     }
 
 
+def optimize_melanopic_pareto(
+    min_apca_lc: float = 70.0,
+    target_j_hk: float = 76.0,
+    backlight_pct: float = 40.0,
+    viewing_distance_cm: float = 60.0,
+    screen_diagonal_in: float = 24.0,
+    observer_age: int = 32,
+    color_science: str = "cam16_hk",
+) -> dict:
+    """3-primary RGB melanopic Pareto optimizer under APCA contrast and CAM16 H-K lightness constraints.
+
+    Because standard 3-primary sRGB monitors tie L/M/S cone coordinates uniquely without silent-substitution
+    degrees of freedom (unlike 4+ primary lab displays), exploits Helmholtz-Kohlrausch brightness equivalence
+    (J_hk) to minimize CIE S 026 retinal mEDI while guaranteeing readable |APCA Lc| and apparent J_hk.
+    """
+    best = None
+    best_lux = float("inf")
+    sci = color_science if color_science in ("classic", "bradford", "cam16_hk") else "cam16_hk"
+
+    # Fast deterministic coarse grid over (kelvin, desaturation, white_ceiling)
+    for k_val in (2100.0, 2400.0, 2700.0, 3000.0, 3400.0, 3800.0, 4200.0):
+        for desat in (0.45, 0.60, 0.75, 0.90):
+            for ceil in (0.70, 0.78, 0.86, 0.92):
+                m = paper_matrix(
+                    kelvin=k_val,
+                    desaturation=desat,
+                    black_floor=0.08,
+                    white_ceiling=ceil,
+                    contrast=1.05,
+                    luminance=1.0,
+                    color_science=sci,
+                )
+                erg = analyze_matrix(m)
+                if abs(erg["apca_lc"]) < float(min_apca_lc):
+                    continue
+                j_hk = srgb_to_cam16_hk(erg["white_rgb"])["J_hk"]
+                if j_hk < float(target_j_hk) - 3.0:
+                    continue
+                medi = estimate_ocular_medi(
+                    m,
+                    backlight_pct=backlight_pct,
+                    viewing_distance_cm=viewing_distance_cm,
+                    screen_diagonal_in=screen_diagonal_in,
+                    observer_age=observer_age,
+                )
+                lux = float(medi["retinal_medi_lux"])
+                if lux < best_lux:
+                    best_lux = lux
+                    best = {
+                        "matrix": m,
+                        "params": {
+                            "kelvin": int(k_val),
+                            "desaturation": desat,
+                            "black_floor": 0.08,
+                            "white_ceiling": ceil,
+                            "contrast": 1.05,
+                        },
+                        "apca_lc": erg["apca_lc"],
+                        "j_hk": j_hk,
+                        "melanopic_der": erg["melanopic_der"],
+                        "retinal_medi_lux": lux,
+                        "brown_evening_compliant": medi["brown_evening_compliant"],
+                        "three_primary_bound_note": (
+                            "Exact chromaticity-invariant silent substitution requires >=4 primaries; "
+                            "matrix minimizes retinal mEDI via H-K perceived lightness equivalence on 3-primary sRGB."
+                        ),
+                    }
+
+    if best is None:
+        # Fallback if aggressive targets leave no feasible point: highest contrast warm matrix
+        m = preset("amber_candle", color_science=sci)
+        erg = analyze_matrix(m)
+        medi = estimate_ocular_medi(
+            m, backlight_pct=backlight_pct, viewing_distance_cm=viewing_distance_cm,
+            screen_diagonal_in=screen_diagonal_in, observer_age=observer_age,
+        )
+        best = {
+            "matrix": m,
+            "params": dict(PRESET_VALUES["amber_candle"]),
+            "apca_lc": erg["apca_lc"],
+            "j_hk": srgb_to_cam16_hk(erg["white_rgb"])["J_hk"],
+            "melanopic_der": erg["melanopic_der"],
+            "retinal_medi_lux": medi["retinal_medi_lux"],
+            "brown_evening_compliant": medi["brown_evening_compliant"],
+            "three_primary_bound_note": "Fallback to amber_candle; relax target_j_hk or min_apca_lc for broader Pareto set.",
+        }
+    return best
+
+
 def _rgb_hex(rgb: Tuple[float, float, float]) -> str:
     return "#%02X%02X%02X" % tuple(max(0, min(255, round(c * 255))) for c in rgb)
 
@@ -977,6 +1066,7 @@ __all__ = [
     "melanopic_der",
     "melanopic_stimulus",
     "estimate_ocular_medi",
+    "optimize_melanopic_pareto",
     "analyze_matrix",
     "paper_matrix",
     "inverted_paper_matrix",

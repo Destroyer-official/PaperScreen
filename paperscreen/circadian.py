@@ -414,14 +414,26 @@ def circadian_state(
 
 
 def default_ode_state(bedtime_hour: int = 23, local_hour: float = 12.0) -> Dict[str, float]:
-    """Initialize entrained Forger-Jewett-Kronauer limit-cycle coordinates."""
+    """Initialize entrained FJK99 limit-cycle + Emanuel-Do tristable melanopsin + Process S coordinates."""
     # Subjective CBT_min occurs ~2.5 h before typical 7h wake (= bedtime + 4.5h)
     cbt_min_h = (float(bedtime_hour) + 4.5) % 24.0
+    wake_h = (float(bedtime_hour) + 7.0) % 24.0
+    wake_elapsed = (float(local_hour) - wake_h) % 24.0
+    # Approximate daytime Process S (tau_w = 18.2h, post-sleep baseline ~0.22)
+    if wake_elapsed <= 17.5:
+        s0 = 1.0 - (1.0 - 0.22) * math.exp(-wake_elapsed / 18.2)
+    else:
+        sleep_elapsed = wake_elapsed - 17.5
+        s0 = 0.72 * math.exp(-sleep_elapsed / 4.2)
     theta = 2.0 * math.pi * ((float(local_hour) - cbt_min_h) / 24.0)
     return {
         "x": -math.cos(theta),
         "xc": math.sin(theta),
         "n": 0.25,
+        "R": 0.78,
+        "M": 0.14,
+        "E": 0.08,
+        "process_s": round(max(0.10, min(0.95, s0)), 4),
         "local_hour": float(local_hour) % 24.0,
     }
 
@@ -433,15 +445,16 @@ def step_circadian_ode(
     local_hour: Optional[float] = None,
     bedtime_hour: int = 23,
     observer_age: int = 32,
+    long_wave_ratio: float = 0.35,
+    asleep: bool = False,
 ) -> Dict[str, float | bool]:
-    """Integrate Process L + Process P (FJK99) + Komal et al. (Nature 2026) daytime ipRGC gate.
+    """Integrate Process L/P (FJK99), Komal (2026) ipRGC gate, Tristable Melanopsin (R,M,E), and Process S.
 
-    Models:
-    - Retinal light adaptation n (Process L) adjusted for CIE 203 observer age transmittance.
-    - Komal et al. (2026) daytime ipRGC depolarization-block gating, preventing daytime
-      environmental brightness from spuriously shifting the master SCN oscillator.
-    - Coupled van der Pol pacemaker (x, xc) via RK4 integration and DLMO / St. Hilaire
-      melatonin suppression estimation.
+    Combines:
+    - Process L + van der Pol SCN (FJK99) + Komal et al. (Nature 2026) daytime ipRGC block.
+    - Emanuel & Do (Neuron 2015) / 2025-2026 tristable melanopsin photodynamics (|R>, |M>, |E>)
+      where >580 nm amber/red photoreversal clears active signaling Metamelanopsin |M>.
+    - Skeldon & Dijk (npj Biol. Timing Sleep 2025) Process S sleep-homeostat ODE.
     """
     from . import color_matrix
 
@@ -454,9 +467,19 @@ def step_circadian_ode(
     xc = float(st.get("xc", 1.0))
     n_raw = st.get("n", st.get("adaptation_n", 0.25))
     n = max(0.0, min(1.0, float(n_raw)))
+    r_state = max(0.0, float(st.get("R", st.get("melanopsin_R", 0.78))))
+    m_state = max(0.0, float(st.get("M", st.get("melanopsin_M", 0.14))))
+    e_state = max(0.0, float(st.get("E", st.get("melanopsin_E", 0.08))))
+    tot_rme = r_state + m_state + e_state
+    if tot_rme <= 1e-6:
+        r_state, m_state, e_state = 0.78, 0.14, 0.08
+    else:
+        r_state, m_state, e_state = r_state / tot_rme, m_state / tot_rme, e_state / tot_rme
+    proc_s = max(0.05, min(0.98, float(st.get("process_s", 0.45))))
 
     k_age = color_matrix.age_melanopic_correction(int(observer_age))
     i_ret = max(0.0, float(medi_lux)) * k_age
+    lw = max(0.0, min(1.0, float(long_wave_ratio)))
 
     # FJK99 retinal transduction parameters
     alpha_0 = 0.05
@@ -470,6 +493,17 @@ def step_circadian_ode(
 
     ratio = (i_ret / i_0) ** p_exp if i_ret > 0.0 else 0.0
     alpha_i = alpha_0 * (ratio / (1.0 + ratio))
+
+    # Tristable Melanopsin normalized spectral fluxes (short blue-cyan excites R->M; long amber/red clears M->E/R)
+    flux_norm = min(5.0, i_ret / 120.0)
+    k_rm = 1.6 * flux_norm * max(0.05, 1.0 - 0.85 * lw)
+    k_mr = 0.55 * flux_norm * lw + 0.35  # long-wave photoreversal + thermal dark recovery
+    k_me = 1.45 * flux_norm * lw
+    k_er = 0.85 * flux_norm * (0.5 + 0.5 * lw) + 0.15
+
+    # Skeldon & Dijk (2025) Process S constants (tau_w = 18.2h wake, tau_s = 4.2h sleep)
+    tau_w = 18.2
+    tau_s = 4.2
 
     def _derivs(vx: float, vxc: float, vn: float) -> Tuple[float, float, float]:
         dn = 60.0 * (alpha_i * (1.0 - vn) - beta * vn)
@@ -487,6 +521,7 @@ def step_circadian_ode(
     total_h = max(0.001, float(dt_hours))
     steps = max(1, int(math.ceil(total_h / 0.1)))
     h_step = total_h / float(steps)
+    prev_m = m_state
     for _ in range(steps):
         k1x, k1xc, k1n = _derivs(x, xc, n)
         k2x, k2xc, k2n = _derivs(x + 0.5 * h_step * k1x, xc + 0.5 * h_step * k1xc, n + 0.5 * h_step * k1n)
@@ -496,6 +531,21 @@ def step_circadian_ode(
         xc += (h_step / 6.0) * (k1xc + 2.0 * k2xc + 2.0 * k3xc + k4xc)
         n = max(0.0, min(1.0, n + (h_step / 6.0) * (k1n + 2.0 * k2n + 2.0 * k3n + k4n)))
 
+        # Step tristable R-M-E photopigment dynamics conservatively
+        dr = -(k_rm * r_state) + k_mr * m_state + k_er * e_state
+        dm = k_rm * r_state - (k_mr + k_me) * m_state
+        de = k_me * m_state - k_er * e_state
+        r_state = max(0.0, r_state + h_step * dr)
+        m_state = max(0.0, m_state + h_step * dm)
+        e_state = max(0.0, e_state + h_step * de)
+        s_rme = r_state + m_state + e_state
+        if s_rme > 1e-9:
+            r_state, m_state, e_state = r_state / s_rme, m_state / s_rme, e_state / s_rme
+
+        # Step Process S homeostatic sleep pressure
+        ds = (-proc_s / tau_s) if asleep else ((1.0 - proc_s) / tau_w)
+        proc_s = max(0.05, min(0.98, proc_s + h_step * ds))
+
     # Biological phase relative to CBT_min
     phase_rad = math.atan2(xc, -x) % (2.0 * math.pi)
     phase_deg = math.degrees(phase_rad)
@@ -503,7 +553,7 @@ def step_circadian_ode(
     dlmo_shift_h = ((phase_deg - ((2.0 * math.pi * (((float(local_hour) - ((float(bedtime_hour) + 4.5) % 24.0)) / 24.0))) % (2.0 * math.pi)) * (180.0 / math.pi)) + 180.0) % 360.0 - 180.0
     dlmo_hour = (float(bedtime_hour) - 2.0 - dlmo_shift_h / 15.0) % 24.0
 
-    # St. Hilaire Hill melatonin suppression at current retinal illuminance (I_50 = 25 mEDI lux)
+    # St. Hilaire Hill melatonin suppression scaled gently by active Metamelanopsin |M> occupancy
     i50 = 25.0
     mel_supp = (i_ret ** 1.5) / ((i50 ** 1.5) + (i_ret ** 1.5)) if i_ret > 0.0 else 0.0
     komal_active = bool(x > 0.0 and n >= 0.35)
@@ -511,11 +561,18 @@ def step_circadian_ode(
         datetime.datetime.now().astimezone().replace(hour=int(local_hour) % 24, minute=int((local_hour % 1) * 60), second=0),
         bedtime_hour=int(round((dlmo_hour + 2.0) % 24)),
     )
+    amber_reversal = bool(flux_norm > 0.0 and lw >= 0.65 and (k_mr + k_me) > k_rm)
 
     return {
         "x": round(x, 4),
         "xc": round(xc, 4),
         "adaptation_n": round(n, 4),
+        "melanopsin_R": round(r_state, 4),
+        "melanopsin_M": round(m_state, 4),
+        "melanopsin_E": round(e_state, 4),
+        "process_s": round(proc_s, 4),
+        "homeostatic_pressure_pct": round(proc_s * 100.0, 1),
+        "amber_photoreversal_active": amber_reversal,
         "ode_phase_deg": round(phase_deg, 1),
         "dlmo_hour": round(dlmo_hour, 2),
         "melatonin_suppression_pct": round(mel_supp * 100.0, 1),

@@ -246,6 +246,12 @@ class Daemon:
         self._ocular_session: Optional[ocular.OcularCameraSession] = None
         self._last_ocular_coach_ts: float = 0.0
         self._proximity_alert_since: Optional[float] = None
+        self._glare_angle_deg: float = 90.0
+        self._latest_ocular_metrics: Optional[dict] = None
+        self._polarity_date: str = ""
+        self._polarity_ticks: int = 0
+        self._polarity_off_sum: float = 0.0
+        self._polarity_on_sum: float = 0.0
 
     def _sync_hardware_rgb(self, preset: str, cfg: dict, c_state: Optional[dict] = None) -> None:
         """Apply hardware DDC/CI VCP RGB gain warmth if `hardware_rgb_gain` is enabled."""
@@ -322,10 +328,21 @@ class Daemon:
         if self._last_ode_ts > 0.0 and (now - self._last_ode_ts) < 30.0 and "dlmo_hour" in self._ode_state:
             return self._ode_state
 
-        dt_hours = max(0.008, min(2.0, (now - self._last_ode_ts) / 3600.0)) if self._last_ode_ts > 0.0 else (1.0 / 120.0)
+        asleep_gap = False
+        if self._last_ode_ts <= 0.0:
+            prev_ts = float((self._ode_state or {}).get("updated_at", 0.0))
+            if prev_ts > 0.0 and (now - prev_ts) >= 4.0 * 3600.0:
+                dt_hours = min(12.0, (now - prev_ts) / 3600.0)
+                asleep_gap = True
+            else:
+                dt_hours = 1.0 / 120.0
+        else:
+            dt_hours = max(0.008, min(2.0, (now - self._last_ode_ts) / 3600.0))
         self._last_ode_ts = now
 
         cur_m = self.last_matrix if isinstance(self.last_matrix, tuple) else color_matrix.preset(cfg.get("preset", "paper"))
+        w_rgb = color_matrix.apply_matrix(cur_m, (1.0, 1.0, 1.0))
+        lw_ratio = max(0.05, min(0.95, w_rgb[0] / max(1e-6, w_rgb[0] + w_rgb[1] + w_rgb[2])))
         bri = float(self.last_circadian_backlight or (cfg.get("backlight_night", 30) if night else cfg.get("backlight_day", 60)))
         screen_lux = color_matrix.estimate_ocular_medi(
             cur_m,
@@ -337,11 +354,13 @@ class Daemon:
         amb_lux = 35.0 if not night else 4.0
         self._ode_state = circadian.step_circadian_ode(
             state=self._ode_state,
-            medi_lux=float(screen_lux) + amb_lux,
+            medi_lux=0.5 if asleep_gap else (float(screen_lux) + amb_lux),
             dt_hours=dt_hours,
             local_hour=local_hr,
             bedtime_hour=int(cfg.get("bedtime_hour", 23)),
             observer_age=int(cfg.get("observer_age", 32)),
+            long_wave_ratio=lw_ratio,
+            asleep=asleep_gap,
         )
         signals.update(ode_state=self._ode_state)
         return self._ode_state
@@ -375,7 +394,10 @@ class Daemon:
 
         if not metrics:
             self._proximity_alert_since = None
+            self._latest_ocular_metrics = None
             return base_dist
+
+        self._latest_ocular_metrics = metrics
 
         measured_dist = metrics.get("distance_cm")
         eff_dist = float(measured_dist) if isinstance(measured_dist, (int, float)) else base_dist
@@ -411,6 +433,7 @@ class Daemon:
         view_dist_cm: float,
         glare_damp: float,
         active: bool,
+        dominant_angle_deg: float = 90.0,
     ) -> None:
         """Start/update or stop opt-in DX11 Desktop Duplication spatial shader overlay."""
         want = bool(active and cfg.get("shader_compositor", False))
@@ -427,6 +450,11 @@ class Daemon:
             lca_blue_defocus=bool(cfg.get("lca_blue_defocus", False)),
             pattern_glare_damp=float(glare_damp),
             smart_document_dark=bool(cfg.get("smart_document_dark", False)),
+            dominant_angle_deg=float(dominant_angle_deg),
+            vcd_diopters=float(cfg.get("vcd_diopters", 0.0)),
+            vcd_cylinder=float(cfg.get("vcd_cylinder", 0.0)),
+            vcd_axis_deg=float(cfg.get("vcd_axis_deg", 90)),
+            on_pathway_boost=bool(cfg.get("on_pathway_boost", False)),
         )
         if self._dx11_overlay is None:
             eng = shader_engine.Dx11OverlayEngine()
@@ -813,6 +841,11 @@ class Daemon:
                             lca_blue_defocus=bool(cfg.get("lca_blue_defocus", False)),
                             pattern_glare_damp=self._glare_damp,
                             smart_document_dark=bool(cfg.get("smart_document_dark", False)),
+                            dominant_angle_deg=self._glare_angle_deg,
+                            vcd_diopters=float(cfg.get("vcd_diopters", 0.0)),
+                            vcd_cylinder=float(cfg.get("vcd_cylinder", 0.0)),
+                            vcd_axis_deg=float(cfg.get("vcd_axis_deg", 90)),
+                            on_pathway_boost=bool(cfg.get("on_pathway_boost", False)),
                         )
                         self._dx11_overlay.update_params(params)
                     else:
@@ -986,18 +1019,54 @@ class Daemon:
                             # Attenuate blinding white documents gently (up to 14% reduction at APL=1.0)
                             apl_scale = round(1.0 - 0.14 * ((self._apl_ema - 0.60) / 0.40), 2)
 
-                    # Opt-in Wilkins 1-4 cpd Pattern Glare Monitor
+                    # Opt-in Wilkins 1-4 cpd & Penacchio 2D Anisotropic 1/f Stress + Polarity Guard
                     glare_damp = 0.0
                     if cfg.get("pattern_glare_guard", False):
                         if (now - self._last_glare_check) >= 2.0:
                             self._last_glare_check = now
-                            pg = pattern_glare.measure_desktop_pattern_glare(
+                            pg2 = pattern_glare.measure_desktop_2d_stress(
                                 viewing_distance_cm=eff_view_dist,
                                 screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
                             )
-                            if pg and pg.get("pattern_glare_index", 0.0) > 0.45:
-                                exc_pg = (pg["pattern_glare_index"] - 0.45) / 0.55
-                                self._glare_scale = round(max(0.88, 1.0 - 0.10 * exc_pg), 2)
+                            pg = pg2 or pattern_glare.measure_desktop_pattern_glare(
+                                viewing_distance_cm=eff_view_dist,
+                                screen_diagonal_in=float(cfg.get("screen_diagonal_in", 24.0)),
+                            )
+                            if pg:
+                                self._glare_angle_deg = float(pg.get("dominant_angle_deg", 90.0))
+                                stress_val = max(
+                                    float(pg.get("pattern_glare_index", 0.0)),
+                                    float(pg.get("cone_residual_energy", 0.0)),
+                                )
+                                if stress_val > 0.45:
+                                    exc_pg = (stress_val - 0.45) / 0.55
+                                    self._glare_scale = round(max(0.88, 1.0 - 0.10 * exc_pg), 2)
+                                else:
+                                    self._glare_scale = 1.0
+                                if pg2:
+                                    today_iso = datetime.date.today().isoformat()
+                                    if self._polarity_date != today_iso:
+                                        self._polarity_date = today_iso
+                                        self._polarity_ticks = 0
+                                        self._polarity_off_sum = 0.0
+                                        self._polarity_on_sum = 0.0
+                                    self._polarity_ticks += 1
+                                    self._polarity_off_sum += float(pg2.get("bright_off_fraction", 0.0)) * 100.0
+                                    self._polarity_on_sum += float(pg2.get("dark_on_fraction", 0.0)) * 100.0
+                                    pol_stats = {
+                                        "date": today_iso,
+                                        "samples": self._polarity_ticks,
+                                        "avg_bright_off_pct": round(self._polarity_off_sum / self._polarity_ticks, 1),
+                                        "avg_dark_on_pct": round(self._polarity_on_sum / self._polarity_ticks, 1),
+                                    }
+                                    signals.update(
+                                        glare_2d_metrics={
+                                            "cone_residual_energy": pg2.get("cone_residual_energy", 0.0),
+                                            "dominant_angle_deg": pg2.get("dominant_angle_deg", 90.0),
+                                            "anisotropy_ratio": pg2.get("anisotropy_ratio", 1.0),
+                                        },
+                                        polarity_stats=pol_stats,
+                                    )
                             else:
                                 self._glare_scale = 1.0
                         if self._glare_scale < 0.999:
@@ -1007,17 +1076,21 @@ class Daemon:
                     else:
                         self._glare_scale = 1.0
                         self._glare_damp = 0.0
+                        self._glare_angle_deg = 90.0
 
-                    # Integrated 20-20-20 + Blink-Reset Break Scheduler (defers during fullscreen/presentation)
+                    # Integrated 20-20-20 + DEWS III Evaporative Adaptive Break Scheduler
                     if cfg.get("breaks_enabled", True) and not self._is_standalone_breaks_running():
                         quns = winlib.get_user_notification_state()
                         pres_blocked = (quns in (2, 3, 4, 6)) or winlib.is_foreground_fullscreen()
+                        om = self._latest_ocular_metrics if isinstance(self._latest_ocular_metrics, dict) else {}
                         ev = self.break_scheduler.tick(
                             enabled=True,
                             interval_minutes=int(cfg.get("break_interval_minutes", 20)),
                             duration_seconds=int(cfg.get("break_duration_seconds", 20)),
                             presentation_blocked=pres_blocked,
                             blink_prompts=bool(cfg.get("break_blink_prompts", True)),
+                            evaporative_load=float(om.get("evaporative_load", 0.0) or 0.0),
+                            hippus_fatigue_index=om.get("hippus_fatigue_index"),
                         )
                         if ev and ev.get("event") == "break_prompt":
                             toasts.show_async(ev["title"], ev["message"], reminder=True)
@@ -1085,7 +1158,9 @@ class Daemon:
                         pwm_scale=self._pwm_scale,
                     )
                     was_overlay = bool(self._dx11_overlay and self._dx11_overlay.is_running)
-                    self._sync_shader_compositor(cfg, target, eff_view_dist, glare_damp, active=True)
+                    self._sync_shader_compositor(
+                        cfg, target, eff_view_dist, glare_damp, active=True, dominant_angle_deg=self._glare_angle_deg
+                    )
                     now_overlay = bool(self._dx11_overlay and self._dx11_overlay.is_running)
                     matrix_changed = (target != self.last_matrix)
 

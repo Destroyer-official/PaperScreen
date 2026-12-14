@@ -191,6 +191,11 @@ class SettingsWindow:
         self.var_ocular_prox = tk.IntVar(value=int(self.cfg.get("ocular_proximity_alert_cm", 40)))
         self.var_observer_age = tk.IntVar(value=int(self.cfg.get("observer_age", 32)))
         self.var_pwm_floor = tk.IntVar(value=int(self.cfg.get("monitor_pwm_safe_floor", 20)))
+        self.var_panel_dimming = tk.StringVar(value=str(self.cfg.get("panel_dimming_type", "unknown")))
+        self.var_vcd_diopters = tk.DoubleVar(value=float(self.cfg.get("vcd_diopters", 0.0)))
+        self.var_vcd_cylinder = tk.DoubleVar(value=float(self.cfg.get("vcd_cylinder", 0.0)))
+        self.var_vcd_axis = tk.IntVar(value=int(self.cfg.get("vcd_axis_deg", 90)))
+        self.var_on_boost = tk.BooleanVar(value=bool(self.cfg.get("on_pathway_boost", False)))
         self.var_view_dist = tk.IntVar(value=self.cfg.get("viewing_distance_cm", 60))
         self.var_diag_in = tk.DoubleVar(value=self.cfg.get("screen_diagonal_in", 24.0))
         self.var_lat = tk.StringVar(value="" if self.cfg.get("latitude") is None else str(self.cfg.get("latitude")))
@@ -231,6 +236,11 @@ class SettingsWindow:
         self.var_ocular_prox.set(int(self.cfg.get("ocular_proximity_alert_cm", 40)))
         self.var_observer_age.set(int(self.cfg.get("observer_age", 32)))
         self.var_pwm_floor.set(int(self.cfg.get("monitor_pwm_safe_floor", 20)))
+        self.var_panel_dimming.set(str(self.cfg.get("panel_dimming_type", "unknown")))
+        self.var_vcd_diopters.set(float(self.cfg.get("vcd_diopters", 0.0)))
+        self.var_vcd_cylinder.set(float(self.cfg.get("vcd_cylinder", 0.0)))
+        self.var_vcd_axis.set(int(self.cfg.get("vcd_axis_deg", 90)))
+        self.var_on_boost.set(bool(self.cfg.get("on_pathway_boost", False)))
         self.var_solar_circadian.set(bool(self.cfg.get("solar_circadian", False)))
         self.var_circadian_continuous.set(bool(self.cfg.get("circadian_continuous", True)))
         self.var_view_dist.set(int(self.cfg.get("viewing_distance_cm", 60)))
@@ -576,33 +586,67 @@ class SettingsWindow:
         cb_sci.pack(side="left")
         cb_sci.bind("<<ComboboxSelected>>", lambda _e: (self._refresh_preset_chips(), self._schedule_live_preview()))
 
-        # Spatial Shaders Strip (Phase 3 DX11 HLSL)
+        # Spatial Shaders & Optical Control Strip (DX11 HLSL + VCD Tikhonov + P6 Pareto)
         shader_bar = tk.Frame(
-            parent, bg=self.subcard_color, padx=10, pady=4,
+            parent, bg=self.subcard_color, padx=10, pady=5,
             highlightthickness=1, highlightbackground=self.border_color
         )
         shader_bar.pack(fill="x", pady=(0, 8))
-        tk.Label(shader_bar, text="DX11 Spatial Shaders:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.accent_color).pack(side="left", padx=(0, 6))
+        sh_r1 = tk.Frame(shader_bar, bg=self.subcard_color)
+        sh_r1.pack(fill="x")
+        tk.Label(sh_r1, text="DX11 Shaders:", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.accent_color).pack(side="left", padx=(0, 6))
         tk.Checkbutton(
-            shader_bar, text="LCA Blue Defocus", variable=self.var_lca_defocus,
+            sh_r1, text="LCA Blue Defocus", variable=self.var_lca_defocus,
             bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
             command=self._update_ergonomics_card,
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
         tk.Checkbutton(
-            shader_bar, text="Smart Doc-Only Dark", variable=self.var_smart_dark,
+            sh_r1, text="Smart Doc Dark", variable=self.var_smart_dark,
             bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
             command=self._update_ergonomics_card,
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
         tk.Checkbutton(
-            shader_bar, text="Live DX11 Overlay", variable=self.var_shader_compositor,
+            sh_r1, text="ON-Pathway Boost", variable=self.var_on_boost,
+            bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
+            command=self._update_ergonomics_card,
+        ).pack(side="left", padx=(0, 6))
+        tk.Checkbutton(
+            sh_r1, text="Live DX11 Overlay", variable=self.var_shader_compositor,
             bg=self.subcard_color, activebackground=self.subcard_color, font=("Segoe UI", 8),
             command=self._refresh_status_header,
         ).pack(side="left")
         self.lbl_dx11_pill = tk.Label(
-            shader_bar, text="HLSL 5.0", font=("Segoe UI", 7, "bold"),
+            sh_r1, text="HLSL 5.0", font=("Segoe UI", 7, "bold"),
             bg="#E4DCCE", fg=self.accent_color, padx=6, pady=1,
         )
         self.lbl_dx11_pill.pack(side="right")
+
+        sh_r2 = tk.Frame(shader_bar, bg=self.subcard_color)
+        sh_r2.pack(fill="x", pady=(4, 0))
+        tk.Label(sh_r2, text="VCD Optics (D):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
+        tk.Spinbox(
+            sh_r2, from_=-2.0, to=2.0, increment=0.25, width=5,
+            textvariable=self.var_vcd_diopters, bg=self.card_color, relief="solid", bd=1,
+            command=self._update_ergonomics_card,
+        ).pack(side="left", padx=(4, 8))
+        tk.Label(sh_r2, text="Cyl:", font=("Segoe UI", 8), bg=self.subcard_color, fg=self.sub_color).pack(side="left")
+        tk.Spinbox(
+            sh_r2, from_=-1.5, to=1.5, increment=0.25, width=5,
+            textvariable=self.var_vcd_cylinder, bg=self.card_color, relief="solid", bd=1,
+            command=self._update_ergonomics_card,
+        ).pack(side="left", padx=(3, 8))
+        tk.Label(sh_r2, text="Axis:", font=("Segoe UI", 8), bg=self.subcard_color, fg=self.sub_color).pack(side="left")
+        tk.Spinbox(
+            sh_r2, from_=0, to=180, increment=15, width=4,
+            textvariable=self.var_vcd_axis, bg=self.card_color, relief="solid", bd=1,
+            command=self._update_ergonomics_card,
+        ).pack(side="left", padx=(3, 8))
+        tk.Button(
+            sh_r2, text="Pareto Min-mEDI", font=("Segoe UI", 8, "bold"),
+            bg="#DFD6C6", fg=self.accent_color, activebackground="#D0C4AF",
+            relief="flat", padx=8, pady=2, cursor="hand2",
+            command=self._apply_pareto_optimal,
+        ).pack(side="right")
 
         # Split Studio Body: Left = Sliders, Right = Live Reading Preview & Telemetry
         split = tk.Frame(parent, bg=self.card_color)
@@ -719,6 +763,36 @@ class SettingsWindow:
             else:
                 card.config(highlightbackground=self.border_color, highlightthickness=1)
 
+    def _apply_pareto_optimal(self):
+        """Solve 3-primary H-K melanopic Pareto minimum while preserving >=70 |APCA Lc|."""
+        bri = float(self.var_bri_night.get() if config.is_night() else self.var_bri_day.get())
+        age = int(self.var_observer_age.get()) if hasattr(self, "var_observer_age") else int(self.cfg.get("observer_age", 32))
+        vdist = float(self.var_view_dist.get()) if hasattr(self, "var_view_dist") else float(self.cfg.get("viewing_distance_cm", 60))
+        diag = float(self.var_diag_in.get()) if hasattr(self, "var_diag_in") else float(self.cfg.get("screen_diagonal_in", 24.0))
+        res = color_matrix.optimize_melanopic_pareto(
+            min_apca_lc=70.0,
+            target_j_hk=76.0,
+            backlight_pct=bri,
+            viewing_distance_cm=vdist,
+            screen_diagonal_in=diag,
+            observer_age=age,
+            color_science="cam16_hk",
+        )
+        p = res["params"]
+        self._user_adjusting = False
+        self.var_invert.set(False)
+        self.var_preset.set("custom")
+        self.var_color_science.set("cam16_hk")
+        self.var_kelvin.set(int(p.get("kelvin", 2700)))
+        self.var_desat.set(round(float(p.get("desaturation", 0.45)) * 100.0, 1))
+        self.var_floor.set(round(float(p.get("black_floor", 0.08)) * 100.0, 1))
+        self.var_ceiling.set(round(float(p.get("white_ceiling", 0.86)) * 100.0, 1))
+        self.var_contrast.set(round(float(p.get("contrast", 1.05)), 2))
+        self._update_all_slider_labels()
+        self._user_adjusting = True
+        self._highlight_preset_card()
+        self._schedule_live_preview()
+
     def select_preset(self, name: str):
         """Select a visual preset card and apply its calibrated slider values."""
         self.var_preset.set(name)
@@ -799,6 +873,10 @@ class SettingsWindow:
                 tags.append("DocDark")
             if lca_on:
                 tags.append("LCA")
+            if getattr(self, "var_on_boost", None) and self.var_on_boost.get():
+                tags.append("ON+")
+            if getattr(self, "var_vcd_diopters", None) and abs(float(self.var_vcd_diopters.get())) >= 0.15:
+                tags.append("VCD")
             tag_str = (" [" + "+".join(tags) + "]") if tags else ""
 
             self.preview_card.config(bg=bg_hex)
@@ -1261,7 +1339,11 @@ class SettingsWindow:
                 dlmo_mm = int(round((dlmo_h % 1.0) * 60)) % 60
                 c.create_text(xd, pad_y + 2, text=f"DLMO {dlmo_hh:02d}:{dlmo_mm:02d}", font=("Segoe UI", 7, "bold"), fill="#6E4726", anchor="n")
                 gate_tag = "Komal Block ON" if cur_st["ode"].get("komal_daytime_gate_active") else "SCN Gate Open"
-                ode_suffix = f" · FJK99 [{gate_tag}]"
+                ps_pct = cur_st["ode"].get("homeostatic_pressure_pct")
+                mel_m = cur_st["ode"].get("melanopsin_M")
+                extra_s = f" · S={ps_pct}%" if ps_pct is not None else ""
+                extra_m = f" · |M>={mel_m}" if mel_m is not None else ""
+                ode_suffix = f" · FJK99 [{gate_tag}]{extra_s}{extra_m}"
 
             c.create_oval(xn - 4, yn - 4, xn + 4, yn + 4, fill=self.green_color, outline="#FFFFFF", width=1.5)
             c.create_text(
@@ -1345,7 +1427,7 @@ class SettingsWindow:
             ("Dist (cm):", 30, 150, 5, 4, self.var_view_dist, self._update_ergonomics_card),
             ("Diag (in):", 10, 65, 1, 5, self.var_diag_in, self._update_ergonomics_card),
             ("Age (CIE 203):", 5, 100, 1, 4, self.var_observer_age, self._update_ergonomics_card),
-            ("PWM Floor %:", 0, 80, 5, 4, self.var_pwm_floor, None),
+            ("PWM Floor %:", 0, 80, 5, 4, self.var_pwm_floor, self._update_tlm_badge),
         ):
             tk.Label(geom_row, text=lbl_txt, font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
             sb = tk.Spinbox(
@@ -1357,6 +1439,22 @@ class SettingsWindow:
             if cmd_fn:
                 sb.bind("<FocusOut>", lambda _e, fn=cmd_fn: fn())
                 sb.bind("<Return>", lambda _e, fn=cmd_fn: fn())
+
+        tlm_row = tk.Frame(geom_card, bg=self.subcard_color)
+        tlm_row.pack(fill="x", pady=(6, 0))
+        tk.Label(tlm_row, text="Panel Dimming Profile (IEEE 1789):", font=("Segoe UI", 8, "bold"), bg=self.subcard_color, fg=self.text_color).pack(side="left")
+        cb_tlm = ttk.Combobox(
+            tlm_row,
+            textvariable=self.var_panel_dimming,
+            values=["unknown", "dc_safe", "high_freq_pwm", "oled_pwm", "low_freq_pwm"],
+            state="readonly",
+            width=14,
+        )
+        cb_tlm.pack(side="left", padx=(6, 8))
+        cb_tlm.bind("<<ComboboxSelected>>", lambda _e: self._update_tlm_badge())
+        self.lbl_tlm_badge = tk.Label(tlm_row, text="", font=("Segoe UI", 8), bg=self.subcard_color, fg=self.accent_color, anchor="w")
+        self.lbl_tlm_badge.pack(side="left", fill="x", expand=True)
+        self._update_tlm_badge()
 
         ocular_row = tk.Frame(geom_card, bg=self.subcard_color)
         ocular_row.pack(fill="x", pady=(8, 0))
@@ -1382,6 +1480,17 @@ class SettingsWindow:
         )
         self.lbl_ocular_status.pack(fill="x", pady=(4, 0))
 
+    def _update_tlm_badge(self):
+        if not hasattr(self, "lbl_tlm_badge"):
+            return
+        bri = int(self.var_bri_day.get()) if hasattr(self, "var_bri_day") else 60
+        flr = int(self.var_pwm_floor.get()) if hasattr(self, "var_pwm_floor") else 20
+        dim_t = str(self.var_panel_dimming.get()) if hasattr(self, "var_panel_dimming") else "unknown"
+        rep = backlight.assess_tlm_risk(dim_t, bri, flr)
+        self.lbl_tlm_badge.config(
+            text=f"Risk: {rep['tlm_risk'].upper()} · Safe Floor: {rep['recommended_pwm_floor']}% (Scale {rep['matrix_dimming_scale']})"
+        )
+
     def _probe_ocular_async(self):
         if hasattr(self, "lbl_ocular_status"):
             self.lbl_ocular_status.config(text="Probing UVC camera interfaces & ocular bio-metrics...")
@@ -1398,7 +1507,9 @@ class SettingsWindow:
                 msg = (
                     f"Cameras: {cams} (OpenCV: {'Yes' if st.get('cv2_backend_available') else 'No'}) · "
                     f"Dist: {metrics.get('distance_cm')} cm · Blinks: {metrics.get('blinks_per_min')}/min · "
-                    f"Incomplete: {metrics.get('incomplete_blink_pct')}% · TFOS Risk: {metrics.get('tfos_dry_eye_risk')}"
+                    f"Incomplete: {metrics.get('incomplete_blink_pct')}% · "
+                    f"Evap: {metrics.get('evaporative_load', 0)} ({metrics.get('recommended_break_interval_min', 20)}m) · "
+                    f"TFOS Risk: {metrics.get('tfos_dry_eye_risk')}"
                 )
             except Exception as exc:
                 msg = f"Ocular probe failed: {exc}"
@@ -1715,22 +1826,33 @@ class SettingsWindow:
                     if sp.get("supported")
                     else f"DirectX 11 Shader: {sp.get('error', 'unavailable')}"
                 )
-                pg = pattern_glare.measure_desktop_pattern_glare(
+                pg2 = pattern_glare.measure_desktop_2d_stress(
                     viewing_distance_cm=view_dist,
                     screen_diagonal_in=diag_in,
                 )
-                if pg:
-                    lines.append(f"Pattern Glare (1-4 cpd): index={pg['pattern_glare_index']} ({pg['risk_level']}, peak={pg['peak_cpd']} cpd)")
+                if pg2:
+                    lines.append(
+                        f"2D Stress Tensor (1/f): cone={pg2['cone_residual_energy']} ({pg2['risk_level']}, "
+                        f"angle={pg2['dominant_angle_deg']} deg, OFF={pg2['bright_off_fraction']})"
+                    )
                 cs = circadian.circadian_state(cfg=cfg_snap, ode_state=j.get("ode_state"))
                 if cs.get("model") == "dynamical" and isinstance(cs.get("ode"), dict):
+                    ode_d = cs["ode"]
                     lines.append(
-                        f"Circadian ODE (FJK99+Komal): DLMO={cs['ode'].get('dlmo_hour')}h | KomalGate={cs['ode'].get('komal_daytime_gate_active')}"
+                        f"Circadian ODE (FJK99+Komal+RME): DLMO={ode_d.get('dlmo_hour')}h | "
+                        f"|M>={ode_d.get('melanopsin_M')} | S={ode_d.get('homeostatic_pressure_pct')}%"
                     )
                 else:
                     lines.append(f"Circadian Model: {cs.get('model')} | SolarElev={cs.get('solar_elevation_deg')} deg ({cs.get('solar_phase')})")
                 oc = ocular.status()
+                tlm = backlight.assess_tlm_risk(
+                    str(cfg_snap.get("panel_dimming_type", "unknown")),
+                    int(cfg_snap.get("backlight_day", 60)),
+                    int(cfg_snap.get("monitor_pwm_safe_floor", 20)),
+                )
                 lines.append(
-                    f"Ocular Telemetry: Cameras={oc.get('camera_count')} | OpenCV={oc.get('cv2_backend_available')} | PWM Floor={cfg_snap.get('monitor_pwm_safe_floor', 20)}%"
+                    f"Ocular Telemetry: Cameras={oc.get('camera_count')} | OpenCV={oc.get('cv2_backend_available')} | "
+                    f"TLM={tlm['risk']} (SafeFloor={tlm['recommended_pwm_floor']}%)"
                 )
             except Exception as exc:
                 lines.append(f"Diagnostics error: {exc}")
@@ -1794,6 +1916,11 @@ class SettingsWindow:
         cfg["ocular_proximity_alert_cm"] = int(self.var_ocular_prox.get())
         cfg["observer_age"] = int(self.var_observer_age.get())
         cfg["monitor_pwm_safe_floor"] = int(self.var_pwm_floor.get())
+        cfg["panel_dimming_type"] = str(self.var_panel_dimming.get())
+        cfg["vcd_diopters"] = round(float(self.var_vcd_diopters.get()), 2)
+        cfg["vcd_cylinder"] = round(float(self.var_vcd_cylinder.get()), 2)
+        cfg["vcd_axis_deg"] = int(self.var_vcd_axis.get())
+        cfg["on_pathway_boost"] = bool(self.var_on_boost.get())
         cfg["monitor_offsets"] = self._current_offsets_dict()
         cfg["viewing_distance_cm"] = int(self.var_view_dist.get())
         cfg["screen_diagonal_in"] = float(self.var_diag_in.get())

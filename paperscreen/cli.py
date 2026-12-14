@@ -97,14 +97,19 @@ def main(argv=None) -> int:
         default=None,
         help="observer age (5..100) for CIE 203 / Pokorny lens transmittance mEDI scaling",
     )
+    p_matrix.add_argument("--pareto", action="store_true", help="solve 3-primary H-K melanopic Pareto minimum matrix")
+    p_matrix.add_argument("--min-apca", type=float, default=70.0, help="minimum |APCA Lc| for Pareto optimizer (default 70)")
+    p_matrix.add_argument("--target-j", type=float, default=76.0, help="minimum H-K lightness J_hk for Pareto optimizer (default 76)")
 
     sub.add_parser("circadian", help="show NOAA solar elevation, twilight phase, and circadian targets")
     sub.add_parser("ambient", help="read Windows Ambient Light Sensor (lux) and brightness recommendation")
-    sub.add_parser("glare", help="measure desktop Wilkins 1-4 cpd Pattern Glare spatial spectrum")
+    p_glare = sub.add_parser("glare", help="measure desktop Wilkins 1-4 cpd or 2D 1/f cone Pattern Glare")
+    p_glare.add_argument("--2d", dest="two_d", action="store_true", help="measure 2D anisotropic 1/f residual & ON/OFF polarity")
     sub.add_parser("shader", help="compile & verify Windows DirectX 11 HLSL spatial filter pipeline")
-    p_oc = sub.add_parser("ocular", help="contactless 11.7 mm iris distance & EAR incomplete blink bio-metrics")
+    p_oc = sub.add_parser("ocular", help="contactless 11.7 mm iris distance, EAR blinks & 0.04-2 Hz hippus")
     p_oc.add_argument("--list-cameras", action="store_true", help="enumerate Windows UVC cameras and capture backend")
     p_oc.add_argument("--demo", action="store_true", help="run deterministic 60s iris + EAR demo and publish metrics")
+    p_oc.add_argument("--hippus", action="store_true", help="run deterministic 0.04-2 Hz pupillary hippus + SNR gate demo")
     p_oc.add_argument("--record-ear", type=float, default=None, help="ingest live EAR observation into metrics journal")
     p_oc.add_argument("--record-iris-px", type=float, default=None, help="ingest horizontal iris width (px) into distance estimate")
 
@@ -270,10 +275,16 @@ def main(argv=None) -> int:
     if args.command == "glare":
         from . import pattern_glare
         cfg_now = config.load()
-        res = pattern_glare.measure_desktop_pattern_glare(
-            viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
-            screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
-        )
+        if getattr(args, "two_d", False):
+            res = pattern_glare.measure_desktop_2d_stress(
+                viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
+                screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
+            )
+        else:
+            res = pattern_glare.measure_desktop_pattern_glare(
+                viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
+                screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
+            )
         _print(res or {"error": "desktop scanline capture unavailable"})
         return 0 if res else 1
 
@@ -290,6 +301,10 @@ def main(argv=None) -> int:
                 lca_blue_defocus=bool(cfg_now.get("lca_blue_defocus", False)),
                 pattern_glare_damp=0.15 if cfg_now.get("pattern_glare_guard", False) else 0.0,
                 smart_document_dark=bool(cfg_now.get("smart_document_dark", False)),
+                vcd_diopters=float(cfg_now.get("vcd_diopters", 0.0)),
+                vcd_cylinder=float(cfg_now.get("vcd_cylinder", 0.0)),
+                vcd_axis_deg=float(cfg_now.get("vcd_axis_deg", 90)),
+                on_pathway_boost=bool(cfg_now.get("on_pathway_boost", False)),
             ),
         }
         _print(res)
@@ -300,6 +315,11 @@ def main(argv=None) -> int:
         cfg_now = config.load()
         if args.list_cameras:
             _print({"cameras": ocular.list_cameras(), "cv2_backend_available": ocular.has_camera_backend()})
+            return 0
+        if getattr(args, "hippus", False):
+            import math
+            trace = [0.28 + 0.035 * math.sin(2.0 * math.pi * 0.18 * (i / 10.0)) for i in range(120)]
+            _print(ocular.analyze_pupil_hippus(trace, sample_hz=10.0))
             return 0
         if args.demo:
             rep = ocular.simulate_demo_session(
@@ -346,6 +366,30 @@ def main(argv=None) -> int:
     if args.command == "matrix":
         cfg_now = config.load()
         sci = args.science or cfg_now.get("color_science", "classic")
+        bri = cfg_now.get("backlight_night") if config.is_night() else cfg_now.get("backlight_day")
+        age = args.age if getattr(args, "age", None) is not None else int(cfg_now.get("observer_age", 32))
+        if getattr(args, "pareto", False):
+            res = color_matrix.optimize_melanopic_pareto(
+                min_apca_lc=float(args.min_apca),
+                target_j_hk=float(args.target_j),
+                backlight_pct=float(bri or 40),
+                viewing_distance_cm=float(cfg_now.get("viewing_distance_cm", 60)),
+                screen_diagonal_in=float(cfg_now.get("screen_diagonal_in", 24.0)),
+                observer_age=age,
+                color_science="cam16_hk" if args.science is None else sci,
+            )
+            _print(
+                {
+                    "params": res["params"],
+                    "apca_lc": res["apca_lc"],
+                    "j_hk": res["j_hk"],
+                    "melanopic_der": res["melanopic_der"],
+                    "retinal_medi_lux": res["retinal_medi_lux"],
+                    "brown_evening_compliant": res["brown_evening_compliant"],
+                    "three_primary_bound_note": res["three_primary_bound_note"],
+                }
+            )
+            return 0
         m = color_matrix.preset(args.preset, color_science=sci)
         erg = color_matrix.analyze_matrix(m)
         bri = cfg_now.get("backlight_night") if config.is_night() else cfg_now.get("backlight_day")
@@ -583,6 +627,21 @@ def doctor(repair: bool = False) -> int:
             print(f"[info] DirectX 11 shader probe: {sp.get('error', 'unavailable')}")
     except Exception as exc:
         print(f"[info] DirectX 11 shader probe: {exc}")
+
+    # 4d) IEEE 1789 / CIE SVM panel dimming flicker profile
+    try:
+        cfg_now = config.load()
+        tlm = backlight.assess_tlm_risk(
+            panel_dimming_type=str(cfg_now.get("panel_dimming_type", "unknown")),
+            brightness_pct=int(cfg_now.get("backlight_day", 60)),
+            pwm_floor=int(cfg_now.get("monitor_pwm_safe_floor", 20)),
+        )
+        print(
+            f"[info] Panel TLM risk ({tlm['panel_dimming_profile']} @ {cfg_now.get('backlight_day', 60)}%): "
+            f"{tlm['tlm_risk']} (recommended PWM floor {tlm['recommended_pwm_floor']}%)"
+        )
+    except Exception as exc:
+        print(f"[info] Panel TLM check: {exc}")
 
     # 5) font smoothing
     try:

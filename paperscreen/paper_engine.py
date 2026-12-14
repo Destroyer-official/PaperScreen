@@ -205,6 +205,13 @@ def status() -> dict:
         except Exception:
             ergonomics = None
 
+    bri_now = int(journal.get("backlight_level") or cfg.get("backlight_day", 60))
+    tlm_risk = backlight.assess_tlm_risk(
+        panel_dimming_type=str(cfg.get("panel_dimming_type", "unknown")),
+        brightness_pct=bri_now,
+        pwm_floor=int(cfg.get("monitor_pwm_safe_floor", 20)),
+    )
+
     return {
         "engine_active": bool(journal.get("active")) and daemon_running,
         "daemon_pid": pid if daemon_running else None,
@@ -218,6 +225,9 @@ def status() -> dict:
         "ergonomics": ergonomics,
         "circadian": c_state,
         "ocular": ocular_m,
+        "tlm_risk": tlm_risk,
+        "glare_2d_metrics": journal.get("glare_2d_metrics"),
+        "polarity_stats": journal.get("polarity_stats"),
         "break_stats": breaks.get_stats(),
     }
 

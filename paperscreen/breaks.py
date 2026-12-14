@@ -186,6 +186,8 @@ class BreakScheduler:
         duration_seconds: int = 20,
         presentation_blocked: bool = False,
         blink_prompts: bool = True,
+        evaporative_load: float = 0.0,
+        hippus_fatigue_index: Optional[float] = None,
     ) -> Optional[dict]:
         """Advance scheduler state. Returns an event dict if a reminder or completion occurred."""
         if not enabled:
@@ -219,8 +221,21 @@ class BreakScheduler:
         if now < self.snooze_until_mono:
             return None
 
-        # 4. Check if work interval has elapsed
-        interval_sec = max(1, int(interval_minutes)) * 60.0
+        # 4. Check if work interval has elapsed (bounded DEWS III / hippus adaptive tightening)
+        base_min = max(1, int(interval_minutes))
+        stress = max(0.0, min(1.0, float(evaporative_load or 0.0)))
+        if hippus_fatigue_index is not None:
+            stress = max(stress, max(0.0, min(1.0, float(hippus_fatigue_index))))
+        dews_adapted = False
+        eff_min = base_min
+        if stress > 0.35 and base_min > 8:
+            # Conservative linear compression up to 40%, clamped >= 12 min (for 20 min default)
+            floor_min = min(base_min, max(8, int(round(base_min * 0.60))))
+            factor = max(0.0, min(1.0, (stress - 0.35) / 0.65))
+            eff_min = max(floor_min, int(round(base_min - factor * (base_min - floor_min))))
+            dews_adapted = eff_min < base_min
+
+        interval_sec = eff_min * 60.0
         if (now - self.last_reset_mono) < interval_sec:
             return None
 
@@ -240,6 +255,8 @@ class BreakScheduler:
             "message": msg,
             "skip_level": self.consecutive_skips,
             "duration_seconds": int(duration_seconds),
+            "effective_interval_minutes": eff_min,
+            "dews_iii_adapted": dews_adapted,
         }
 
 

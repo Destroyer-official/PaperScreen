@@ -53,10 +53,17 @@ cbuffer PaperShaderParams : register(b0) {
     float4 m4;              // translation offset (R,G,B,0)
     float2 inv_size;        // 1/width, 1/height
     float  blue_sigma_px;   // Swiatczak-Schaeffel blue-channel LCA blur radius (px)
-    float  glare_damp;      // Wilkins 3 cpd vertical stripe damping factor (0..0.35)
+    float  glare_damp;      // Wilkins / Penacchio 2D steerable 3 cpd damping factor (0..0.35)
     float  smart_dark_thr;  // Smart white-doc dark inversion threshold (0 = off, else ~0.68)
     float  dither_amp;      // Static 8x8 Bayer dither amplitude in LSB steps (0..1.5)
     float  px_per_deg;      // Angular pixel density at viewing distance
+    float  on_boost;        // Poudel (2024) ON-pathway bright glyph lift (0..0.25)
+    float2 aniso_dir;       // Unit orthogonal step direction for 2D anisotropic 1/f notch
+    float  vcd_step_px;     // Vision-Correcting Display Tikhonov kernel tap radius (px)
+    float  vcd_gain;        // VCD optical pre-compensation gain (0 = off)
+    float  vcd_wx;          // Tikhonov horizontal inverse-PSF weight
+    float  vcd_wy;          // Tikhonov vertical inverse-PSF weight
+    float  vcd_wd;          // Tikhonov diagonal inverse-PSF weight
     float  pad0;
 };
 
@@ -82,11 +89,30 @@ float4 main_ps(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float3 center = tex_desktop.Sample(samp_linear, uv).rgb;
     float3 rgb = center;
 
-    // 1) Swiatczak & Schaeffel Red-in-Focus LCA Blue-Channel Defocus Blur
+    // 1) Vision-Correcting Display YUV-Luma Tikhonov Optical Pre-Compensation (zero chroma fringing)
+    if (vcd_gain > 0.001) {
+        float y0 = luma709(rgb);
+        float2 sx = float2(vcd_step_px * inv_size.x, 0.0);
+        float2 sy = float2(0.0, vcd_step_px * inv_size.y);
+        float yx = 0.5 * (luma709(tex_desktop.Sample(samp_linear, uv + sx).rgb)
+                        + luma709(tex_desktop.Sample(samp_linear, uv - sx).rgb));
+        float yy = 0.5 * (luma709(tex_desktop.Sample(samp_linear, uv + sy).rgb)
+                        + luma709(tex_desktop.Sample(samp_linear, uv - sy).rgb));
+        float yd = 0.25 * (luma709(tex_desktop.Sample(samp_linear, uv + sx + sy).rgb)
+                         + luma709(tex_desktop.Sample(samp_linear, uv - sx + sy).rgb)
+                         + luma709(tex_desktop.Sample(samp_linear, uv + sx - sy).rgb)
+                         + luma709(tex_desktop.Sample(samp_linear, uv - sx - sy).rgb));
+        float y_blur = vcd_wx * yx + vcd_wy * yy + vcd_wd * yd;
+        float headroom = saturate(4.0 * y0 * (1.0 - y0) + 0.15);
+        float dy = (y0 - y_blur) * vcd_gain * headroom;
+        rgb = saturate(rgb + float3(dy, dy, dy));
+    }
+
+    // 2) Swiatczak & Schaeffel Red-in-Focus LCA Blue-Channel Defocus Blur
     if (blue_sigma_px > 0.25) {
         float2 dx = float2(blue_sigma_px * inv_size.x, 0.0);
         float2 dy = float2(0.0, blue_sigma_px * inv_size.y);
-        float b_acc = center.b * 0.28;
+        float b_acc = rgb.b * 0.28;
         b_acc += tex_desktop.Sample(samp_linear, uv + dx).b * 0.14;
         b_acc += tex_desktop.Sample(samp_linear, uv - dx).b * 0.14;
         b_acc += tex_desktop.Sample(samp_linear, uv + dy).b * 0.14;
@@ -98,18 +124,20 @@ float4 main_ps(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         rgb.b = b_acc;
     }
 
-    // 2) Wilkins 3 cpd Vertical Pattern Glare Soft Notch
+    // 3) Wilkins / Penacchio 2D Steerable 3 cpd Pattern Glare Soft Notch
     if (glare_damp > 0.001 && px_per_deg > 5.0) {
         float half_period_px = max(2.0, px_per_deg / 6.0);
-        float2 step_y = float2(0.0, half_period_px * inv_size.y);
-        float3 up = tex_desktop.Sample(samp_linear, uv + step_y).rgb;
-        float3 dn = tex_desktop.Sample(samp_linear, uv - step_y).rgb;
+        float2 step_v = float2(aniso_dir.x * half_period_px * inv_size.x,
+                               aniso_dir.y * half_period_px * inv_size.y);
+        float3 up = tex_desktop.Sample(samp_linear, uv + step_v).rgb;
+        float3 dn = tex_desktop.Sample(samp_linear, uv - step_v).rgb;
         float3 avg_v = 0.5 * (up + dn);
         float osc = luma709(rgb) - luma709(avg_v);
         rgb = saturate(rgb - osc * glare_damp);
     }
 
-    // 3) Smart Document-Only ON/OFF Polarity Inversion (spares photos & dark apps)
+    // 4) Smart Document-Only ON/OFF Polarity Inversion (spares photos & dark apps)
+    float inv_mask = 0.0;
     if (smart_dark_thr > 0.1) {
         float2 off = float2(14.0 * inv_size.x, 14.0 * inv_size.y);
         float3 n0 = tex_desktop.Sample(samp_linear, uv + float2(off.x, 0.0)).rgb;
@@ -119,19 +147,26 @@ float4 main_ps(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         float3 patch = 0.2 * (rgb + n0 + n1 + n2 + n3);
         float patch_y = luma709(patch);
         float sat = max(patch.r, max(patch.g, patch.b)) - min(patch.r, min(patch.g, patch.b));
-        float doc_mask = smoothstep(smart_dark_thr - 0.10, smart_dark_thr + 0.05, patch_y)
-                       * (1.0 - smoothstep(0.18, 0.35, sat));
-        rgb = lerp(rgb, 1.0 - rgb, doc_mask);
+        inv_mask = smoothstep(smart_dark_thr - 0.10, smart_dark_thr + 0.05, patch_y)
+                 * (1.0 - smoothstep(0.18, 0.35, sat));
+        rgb = lerp(rgb, 1.0 - rgb, inv_mask);
     }
 
-    // 4) 5x5 Color Matrix Tone-Mapping (Paper / Bradford / CAM16 H-K)
+    // 5) Poudel (2024) ON-Pathway Bright Glyph Contrast Lift (helps dark-mode stroke acuity)
+    if (on_boost > 0.001) {
+        float y_post = luma709(rgb);
+        float stroke_lift = smoothstep(0.32, 0.86, y_post) * on_boost;
+        rgb = saturate(rgb * (1.0 + stroke_lift));
+    }
+
+    // 6) 5x5 Color Matrix Tone-Mapping (Paper / Bradford / CAM16 H-K)
     float3 mapped = float3(
         dot(rgb, m0.xyz) + m4.x,
         dot(rgb, m1.xyz) + m4.y,
         dot(rgb, m2.xyz) + m4.z
     );
 
-    // 5) Static 8x8 Spatial Bayer Dithering (Zero temporal modulation)
+    // 7) Static 8x8 Spatial Bayer Dithering (Zero temporal modulation)
     if (dither_amp > 0.001) {
         uint bx = ((uint)pos.x) & 7;
         uint by = ((uint)pos.y) & 7;
@@ -159,6 +194,53 @@ class PaperShaderError(OSError):
     """Raised when HLSL compilation or D3D11 initialization fails."""
 
 
+def build_tikhonov_luma_filter(
+    diopters: float = 0.0,
+    cylinder: float = 0.0,
+    axis_deg: float = 90.0,
+    ppd: float = 37.8,
+    reg_lambda: float = 0.08,
+) -> Dict[str, float]:
+    """Compute Tikhonov-regularized inverse-PSF kernel weights for YUV-luma VCD pre-compensation.
+
+    Derives anisotropic blur radii from Zernike defocus/astigmatism magnitudes (assuming 4 mm pupil)
+    and fits normalized directional surround weights + regularized sharpness gain.
+    """
+    d_eff = abs(float(diopters))
+    c_eff = abs(float(cylinder))
+    total_mag = d_eff + 0.5 * c_eff
+    if total_mag < 0.15:
+        return {"step_px": 1.0, "gain": 0.0, "wx": 0.30, "wy": 0.30, "wd": 0.40}
+
+    # Geometric blur radius for 4 mm pupil: r_rad = 0.002 * |D| -> r_px = r_rad * ppd * 57.3
+    sigma_sph = 0.002 * d_eff * 57.2958 * float(ppd)
+    theta = math.radians(float(axis_deg) % 180.0)
+    sigma_x = max(0.35, min(2.2, sigma_sph + 0.002 * c_eff * abs(math.sin(theta)) * 57.2958 * float(ppd)))
+    sigma_y = max(0.35, min(2.2, sigma_sph + 0.002 * c_eff * abs(math.cos(theta)) * 57.2958 * float(ppd)))
+
+    # Normalize directional blur surround weights (sum wx + wy + wd = 1.0)
+    raw_wx = sigma_x
+    raw_wy = sigma_y
+    raw_wd = 0.55 * 0.5 * (sigma_x + sigma_y)
+    tot = raw_wx + raw_wy + raw_wd
+    wx = raw_wx / tot
+    wy = raw_wy / tot
+    wd = raw_wd / tot
+
+    # Tikhonov SNR-bounded gain: G*/(|G|^2 + lambda) attenuation prevents ringing
+    step_px = max(0.85, min(2.1, 0.75 + 0.45 * max(sigma_x, sigma_y)))
+    g_otf = 0.45
+    tik_factor = g_otf / (g_otf * g_otf + max(0.03, float(reg_lambda)))
+    gain = min(0.95, max(0.0, (total_mag / 2.0) * min(1.0, tik_factor * 0.28)))
+    return {
+        "step_px": round(step_px, 3),
+        "gain": round(gain, 3),
+        "wx": round(wx, 4),
+        "wy": round(wy, 4),
+        "wd": round(wd, 4),
+    }
+
+
 def build_shader_params(
     matrix: color_matrix.Matrix,
     width: int = 1920,
@@ -169,14 +251,27 @@ def build_shader_params(
     pattern_glare_damp: float = 0.0,
     smart_document_dark: bool = False,
     dither_amp: float = 0.75,
+    dominant_angle_deg: float = 90.0,
+    vcd_diopters: float = 0.0,
+    vcd_cylinder: float = 0.0,
+    vcd_axis_deg: float = 90.0,
+    on_pathway_boost: bool = False,
 ) -> dict:
-    """Compute GPU cbuffer constants from PaperScreen matrix & viewing geometry."""
+    """Compute GPU cbuffer constants from PaperScreen matrix, 2D glare angle, VCD Tikhonov & viewing geometry."""
     diag_px = math.hypot(max(1, width), max(1, height))
     ppi = diag_px / max(5.0, float(screen_diagonal_in))
     ppd = max(5.0, (ppi / 2.54) * max(20.0, float(viewing_distance_cm)) * math.tan(math.radians(1.0)))
 
     # ~0.045 deg angular blur for simulated Red-in-Focus myopic chromatic defocus (~1.5 px at 60cm/24")
     blue_sigma = round(max(0.8, min(3.2, ppd * 0.045)), 3) if lca_blue_defocus else 0.0
+    ang_rad = math.radians(float(dominant_angle_deg) % 180.0)
+    aniso_dir = (round(math.cos(ang_rad), 4), round(math.sin(ang_rad), 4))
+    vcd = build_tikhonov_luma_filter(
+        diopters=vcd_diopters,
+        cylinder=vcd_cylinder,
+        axis_deg=vcd_axis_deg,
+        ppd=ppd,
+    )
 
     # Matrix col R = [m[0][0], m[1][0], m[2][0]], offset = m[4][0..2]
     return {
@@ -190,6 +285,13 @@ def build_shader_params(
         "smart_dark_thr": 0.68 if smart_document_dark else 0.0,
         "dither_amp": max(0.0, min(1.5, float(dither_amp))),
         "px_per_deg": round(ppd, 2),
+        "on_boost": 0.16 if on_pathway_boost else 0.0,
+        "aniso_dir": aniso_dir,
+        "vcd_step_px": vcd["step_px"],
+        "vcd_gain": vcd["gain"],
+        "vcd_wx": vcd["wx"],
+        "vcd_wy": vcd["wy"],
+        "vcd_wd": vcd["wd"],
     }
 
 
@@ -203,8 +305,17 @@ def _com_release(ptr_val: Optional[int]) -> None:
         pass
 
 
+_DXBC_CACHE: Dict[Tuple[str, str, str], bytes] = {}
+_DXBC_CACHE_LOCK = threading.Lock()
+
+
 def compile_hlsl(source: str, entry: str, target: str) -> bytes:
     """Compile HLSL shader source to DXBC bytecode using Windows inbox d3dcompiler_47.dll."""
+    cache_key = (source, entry, target)
+    with _DXBC_CACHE_LOCK:
+        cached = _DXBC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     try:
         dc = ctypes.WinDLL("d3dcompiler_47")
     except OSError as exc:
@@ -250,7 +361,10 @@ def compile_hlsl(source: str, entry: str, target: str) -> bytes:
         vt_b = ctypes.cast(ctypes.cast(p_code.value, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
         ptr = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(vt_b[3])(p_code.value)
         sz = ctypes.WINFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p)(vt_b[4])(p_code.value)
-        return ctypes.string_at(ptr, sz)
+        dxbc = ctypes.string_at(ptr, sz)
+        with _DXBC_CACHE_LOCK:
+            _DXBC_CACHE[cache_key] = dxbc
+        return dxbc
     finally:
         _com_release(p_err.value)
         _com_release(p_code.value)
@@ -334,6 +448,12 @@ def apply_spatial_filters_cpu(
     lca_blue_defocus: bool = False,
     smart_document_dark: bool = False,
     dither_amp: float = 0.0,
+    vcd_diopters: float = 0.0,
+    vcd_cylinder: float = 0.0,
+    vcd_axis_deg: float = 90.0,
+    on_pathway_boost: bool = False,
+    viewing_distance_cm: float = 60.0,
+    screen_diagonal_in: float = 24.0,
 ) -> List[Tuple[float, float, float]]:
     """Pure-Python spatial reference processor matching `PAPER_PIXEL_SHADER_HLSL` stages.
 
@@ -349,10 +469,37 @@ def apply_spatial_filters_cpu(
         cy = max(0, min(h - 1, y))
         return pixels[cy * w + cx]
 
+    def _luma(c: Tuple[float, float, float]) -> float:
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+    diag_px = math.hypot(w, h)
+    ppi = diag_px / max(5.0, float(screen_diagonal_in))
+    ppd = max(5.0, (ppi / 2.54) * max(20.0, float(viewing_distance_cm)) * math.tan(math.radians(1.0)))
+    vcd = build_tikhonov_luma_filter(vcd_diopters, vcd_cylinder, vcd_axis_deg, ppd=ppd)
+    vcd_gain = float(vcd["gain"])
+    vcd_step = max(1, int(round(vcd["step_px"])))
+
     out: List[Tuple[float, float, float]] = []
     for y in range(h):
         for x in range(w):
             r, g, b = _px(x, y)
+
+            if vcd_gain > 0.001:
+                y0 = _luma((r, g, b))
+                yx = 0.5 * (_luma(_px(x + vcd_step, y)) + _luma(_px(x - vcd_step, y)))
+                yy = 0.5 * (_luma(_px(x, y + vcd_step)) + _luma(_px(x, y - vcd_step)))
+                yd = 0.25 * (
+                    _luma(_px(x + vcd_step, y + vcd_step))
+                    + _luma(_px(x - vcd_step, y + vcd_step))
+                    + _luma(_px(x + vcd_step, y - vcd_step))
+                    + _luma(_px(x - vcd_step, y - vcd_step))
+                )
+                y_blur = vcd["wx"] * yx + vcd["wy"] * yy + vcd["wd"] * yd
+                headroom = max(0.0, min(1.0, 4.0 * y0 * (1.0 - y0) + 0.15))
+                dy = (y0 - y_blur) * vcd_gain * headroom
+                r = max(0.0, min(1.0, r + dy))
+                g = max(0.0, min(1.0, g + dy))
+                b = max(0.0, min(1.0, b + dy))
 
             if lca_blue_defocus:
                 # 5-tap separable Red-in-Focus blue LCA defocus kernel (R & G kept crisp)
@@ -374,6 +521,15 @@ def apply_spatial_filters_cpu(
                 sat = max(pr, pg, pb) - min(pr, pg, pb)
                 if py >= 0.65 and sat <= 0.25:
                     r, g, b = 1.0 - r, 1.0 - g, 1.0 - b
+
+            if on_pathway_boost:
+                y_post = _luma((r, g, b))
+                if y_post > 0.32:
+                    t = max(0.0, min(1.0, (y_post - 0.32) / 0.54))
+                    lift = (t * t * (3.0 - 2.0 * t)) * 0.16
+                    r = min(1.0, r * (1.0 + lift))
+                    g = min(1.0, g * (1.0 + lift))
+                    b = min(1.0, b * (1.0 + lift))
 
             mr, mg, mb = color_matrix.apply_matrix(matrix, (r, g, b))
 
@@ -539,9 +695,10 @@ def _vtbl(ptr_val: int):
 
 
 def _pack_cbuffer(params: dict) -> bytes:
-    """Pack build_shader_params() dict into the 96-byte 16-byte-aligned cbuffer b0."""
+    """Pack build_shader_params() dict into the 128-byte 16-byte-aligned cbuffer b0."""
+    aniso = params.get("aniso_dir", (0.0, 1.0))
     return struct.pack(
-        "<24f",
+        "<32f",
         *params["m0"],
         *params["m1"],
         *params["m2"],
@@ -552,6 +709,14 @@ def _pack_cbuffer(params: dict) -> bytes:
         float(params["smart_dark_thr"]),
         float(params["dither_amp"]),
         float(params["px_per_deg"]),
+        float(params.get("on_boost", 0.0)),
+        float(aniso[0]),
+        float(aniso[1]),
+        float(params.get("vcd_step_px", 1.0)),
+        float(params.get("vcd_gain", 0.0)),
+        float(params.get("vcd_wx", 0.30)),
+        float(params.get("vcd_wy", 0.30)),
+        float(params.get("vcd_wd", 0.40)),
         0.0,
     )
 
@@ -623,7 +788,7 @@ class GpuShaderProcessor:
             raise PaperShaderError(f"CreateShader failed VS=0x{hr_vs & 0xFFFFFFFF:08X} PS=0x{hr_ps & 0xFFFFFFFF:08X}")
 
         # Dynamic constant buffer (USAGE_DYNAMIC=2, BIND_CONSTANT_BUFFER=4, CPU_ACCESS_WRITE=0x10000)
-        cb_desc = _D3D11_BUFFER_DESC(96, 2, 4, 0x10000, 0, 0)
+        cb_desc = _D3D11_BUFFER_DESC(128, 2, 4, 0x10000, 0, 0)
         hr_cb = ctypes.WINFUNCTYPE(
             ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_BUFFER_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
         )(vt_d[3])(self._dev.value, ctypes.byref(cb_desc), None, ctypes.byref(self._cb))
@@ -773,6 +938,11 @@ def process_spatial_frame(
     viewing_distance_cm: float = 60.0,
     screen_diagonal_in: float = 24.0,
     prefer_gpu: bool = True,
+    dominant_angle_deg: float = 90.0,
+    vcd_diopters: float = 0.0,
+    vcd_cylinder: float = 0.0,
+    vcd_axis_deg: float = 90.0,
+    on_pathway_boost: bool = False,
 ) -> Dict[str, object]:
     """Process RGB floats [0..1] via D3D11 GPU shader when available, falling back cleanly to CPU."""
     w = max(1, int(width))
@@ -796,6 +966,11 @@ def process_spatial_frame(
                 pattern_glare_damp=pattern_glare_damp,
                 smart_document_dark=smart_document_dark,
                 dither_amp=dither_amp,
+                dominant_angle_deg=dominant_angle_deg,
+                vcd_diopters=vcd_diopters,
+                vcd_cylinder=vcd_cylinder,
+                vcd_axis_deg=vcd_axis_deg,
+                on_pathway_boost=on_pathway_boost,
             )
             with GpuShaderProcessor() as proc:
                 out_bytes = proc.process_rgba(bytes(rgba), w, h, params)
@@ -815,6 +990,12 @@ def process_spatial_frame(
         lca_blue_defocus=lca_blue_defocus,
         smart_document_dark=smart_document_dark,
         dither_amp=dither_amp,
+        vcd_diopters=vcd_diopters,
+        vcd_cylinder=vcd_cylinder,
+        vcd_axis_deg=vcd_axis_deg,
+        on_pathway_boost=on_pathway_boost,
+        viewing_distance_cm=viewing_distance_cm,
+        screen_diagonal_in=screen_diagonal_in,
     )
     return {"backend": "cpu", "feature_level": None, "pixels": cpu_px}
 
@@ -1063,7 +1244,7 @@ class Dx11OverlayEngine:
                 ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
             )(vt_d[15])(dev.value, ps_buf, len(ps_bc), None, ctypes.byref(p_ps))
 
-            cb_desc = _D3D11_BUFFER_DESC(96, 2, 4, 0x10000, 0, 0)
+            cb_desc = _D3D11_BUFFER_DESC(128, 2, 4, 0x10000, 0, 0)
             ctypes.WINFUNCTYPE(
                 ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_D3D11_BUFFER_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
             )(vt_d[3])(dev.value, ctypes.byref(cb_desc), None, ctypes.byref(cb))
@@ -1199,6 +1380,7 @@ __all__ = [
     "PaperShaderError",
     "GpuShaderProcessor",
     "Dx11OverlayEngine",
+    "build_tikhonov_luma_filter",
     "build_shader_params",
     "compile_hlsl",
     "probe_gpu_shader_pipeline",

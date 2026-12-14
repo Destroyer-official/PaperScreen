@@ -453,6 +453,38 @@ def resolve_pwm_safe_split(target_level: int, pwm_floor: int = 20) -> tuple[int,
     return floor, round(ratio, 3)
 
 
+def assess_tlm_risk(panel_dimming_type: str = "unknown", brightness_pct: int = 60, pwm_floor: int = 20) -> dict:
+    """Assess IEEE 1789 / CIE Stroboscopic Visibility (SVM) TLM flicker risk for the panel dimming profile."""
+    ptype = str(panel_dimming_type or "unknown").strip().lower()
+    bri = max(0, min(100, int(brightness_pct)))
+    floor = max(0, min(80, int(pwm_floor)))
+
+    profiles = {
+        "dc_safe": {"recommended_floor": 0, "freq_note": "DC continuous current (no PWM duty ripple)", "base_risk": "low"},
+        "high_freq_pwm": {"recommended_floor": 20, "freq_note": ">=3 kHz IEEE 1789 low-risk zone", "base_risk": "low"},
+        "oled_pwm": {"recommended_floor": 45, "freq_note": "OLED 240-480 Hz PWM / BFI ripple at low gray/lum", "base_risk": "moderate"},
+        "low_freq_pwm": {"recommended_floor": 60, "freq_note": "<1 kHz PWM risk zone (elevated SVM / occipital fatigue)", "base_risk": "high"},
+        "unknown": {"recommended_floor": 20, "freq_note": "Standard conservative >=20% hardware backlight floor", "base_risk": "moderate"},
+    }
+    info = profiles.get(ptype, profiles["unknown"])
+    hw_bri, sw_scale = resolve_pwm_safe_split(bri, floor)
+    rec_floor = info["recommended_floor"]
+    if floor >= rec_floor:
+        effective_risk = "low" if ptype in ("dc_safe", "high_freq_pwm") else "mitigated"
+    else:
+        effective_risk = info["base_risk"]
+    return {
+        "panel_dimming_profile": ptype if ptype in profiles else "unknown",
+        "hardware_backlight_pct": hw_bri,
+        "matrix_dimming_scale": sw_scale,
+        "current_pwm_floor": floor,
+        "recommended_pwm_floor": rec_floor,
+        "tlm_risk": effective_risk,
+        "mitigation_active": sw_scale < 0.999,
+        "note": info["freq_note"],
+    }
+
+
 def repair() -> dict:
     """Scan journal for unrestored/pending backlight and VCP RGB records and attempt restoration."""
     rep = restore()
@@ -469,6 +501,7 @@ __all__ = [
     "set_rgb_gains",
     "restore_rgb_gains",
     "resolve_pwm_safe_split",
+    "assess_tlm_risk",
     "restore",
     "repair",
 ]

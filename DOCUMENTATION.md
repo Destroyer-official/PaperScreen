@@ -19,8 +19,8 @@ paperscreen/
 ├── ambient.py              Windows Ambient Light Sensor (WinRT LightSensor) & lux curve
 ├── circadian.py            NOAA solar geometry, FJK99 + Komal (Nature 2026) circadian ODE, twilight ramps
 ├── ocular.py               Contactless 11.7 mm iris distance & EAR incomplete-blink bio-metrics
-├── pattern_glare.py        Pure-Python radix-2 FFT Wilkins 1-4 cpd stripe Pattern Glare detector
-├── shader_engine.py        DirectX 11 HLSL compiler, offscreen GPU executor & DXGI overlay compositor
+├── pattern_glare.py        2D radix-2 FFT 1/f cortical stress tensor, Wilkins 1-4 cpd glare & ON/OFF polarity
+├── shader_engine.py        DirectX 11 HLSL compiler (YUV Tikhonov VCD, steerable notch, ON-boost), offscreen GPU & DXGI overlay
 ├── winlib.py               Raw Win32 ctypes bindings (Magnification, DXVA2, GDI, DWM, User32, CCD/ACM)
 ├── mhc2.py                 Pure-Python ICC v4.3 + Microsoft MHC2 GPU calibration & WCS associator
 ├── color_matrix.py         Pure-Python 5x5 matrix math, Bradford CAT, APCA & CIE S 026 metrics
@@ -218,6 +218,11 @@ Configuration is stored in `%APPDATA%\PaperScreen\config.json`:
   "ocular_proximity_alert_cm": 40,
   "ambient_auto_brightness": false,
   "monitor_pwm_safe_floor": 20,
+  "panel_dimming_type": "unknown",
+  "vcd_diopters": 0.0,
+  "vcd_cylinder": 0.0,
+  "vcd_axis_deg": 90,
+  "on_pathway_boost": false,
   "monitor_offsets": {},
   "latitude": null,
   "longitude": null,
@@ -233,13 +238,13 @@ Configuration is stored in `%APPDATA%\PaperScreen\config.json`:
 - **`cam16_hk`** computes XYZ-D65 -> CAM16 cone responses & H–K $J_{hk}$ brightness adaptation so saturated warm text keeps natural apparent luminance.
 - **CIE 203 / Pokorny lens density**: `age_melanopic_correction(age)` scales effective retinal mEDI around the 32-year CIE standard observer ($< 0.90\times$ at age $\ge 65$).
 
-### Dynamical FJK99 + Komal (*Nature* 2026) Circadian ODE (`circadian.py`, `daemon.py`)
-- Integrates retinal light adaptation $n$ (Process L) and master pacemaker coordinates $(x, x_c)$ (Process P) via 4th-order Runge–Kutta, applying Komal et al. (*Nature* 2026) daytime ipRGC depolarization-block gating (`0.20x` drive when subjective day $x > 0 \land n \ge 0.35$) and St. Hilaire Hill melatonin suppression ($I_{50} = 25\text{ lx}$). Persisted across daemon ticks in `state.json` (`ode_state`).
+### Dynamical FJK99 + Komal (*Nature* 2026) + Tristable Melanopsin & Process S ODE (`circadian.py`, `daemon.py`)
+- Integrates retinal light adaptation $n$ (Process L), master pacemaker coordinates $(x, x_c)$ (Process P), Skeldon–Dijk Process S sleep pressure ($\tau_w = 18.2\text{ h}$, $\tau_s = 4.2\text{ h}$; *npj Biol. Timing Sleep* 2025), and Emanuel–Do tristable melanopsin photodynamics $(R \leftrightarrow M \leftrightarrow E$, long-wave $>580\text{ nm}$ photoreversal $M \to E/R$; *Neuron* 2015) via 4th-order Runge–Kutta, applying Komal et al. (*Nature* 2026) daytime ipRGC depolarization-block gating (`0.20x` drive when subjective day $x > 0 \land n \ge 0.35$) and St. Hilaire Hill melatonin suppression ($I_{50} = 25\text{ lx}$). Persisted across daemon ticks in `state.json` (`ode_state`).
 
-### DirectX 11 HLSL Spatial Pipeline & Wilkins Pattern Glare (`shader_engine.py`, `pattern_glare.py`)
-- Pure-Python Cooley–Tukey radix-2 FFT scores desktop row luminance around Wilkins' aversive `1.0–4.5 cpd` (`~3.0 cpd`) stripe peak using live `px_per_deg`.
-- `d3dcompiler_47.dll` compiles `vs_5_0`/`ps_5_0` shaders executed either offscreen (`GpuShaderProcessor`) or full-screen (`Dx11OverlayEngine`) via `IDXGIOutputDuplication` -> `IDXGISwapChain` protected by `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE = 0x11)`, with clean fallback to Magnification API when capture is denied or DRM/lock-screen active.
+### DirectX 11 HLSL Spatial Pipeline, YUV Tikhonov VCD & 2D Cortical Stress Tensor (`shader_engine.py`, `pattern_glare.py`)
+- **2D $1/f$ Cortical Stress Tensor (`pattern_glare.py`)**: Computes 2D radix-2 FFT on captured 64x64 desktop luminance patches (`analyze_2d_spectrum`, `measure_desktop_2d_stress`), evaluates radial/anisotropic $1/f^\alpha$ deviation (Penacchio et al. 2023; Hibbard et al. *Vision* 2026), extracts `dominant_angle_deg`, `cone_residual_energy`, and scores retinal ON/OFF polarity (`bright_off_fraction`, `dark_on_fraction`).
+- **DX11 HLSL Stage Stack (`shader_engine.py`)**: `d3dcompiler_47.dll` compiles `vs_5_0`/`ps_5_0` shaders (`128B` `cbuffer`) executed offscreen (`GpuShaderProcessor`) or fullscreen (`Dx11OverlayEngine` via `IDXGIOutputDuplication` + `WDA_EXCLUDEFROMCAPTURE`): (1) **Vision-Correcting Display YUV-Luma Tikhonov pre-compensation** (`vcd_diopters`, `vcd_cylinder`, `vcd_axis_deg`, clamped `[-2.0, +2.0]` D, zero chroma fringing), (2) Swiatczak–Schaeffel blue LCA blur, (3) steerable 2D `aniso_dir` 3 cpd soft notch, (4) smart doc-only dark inversion, (5) Poudel (*J. Neurosci.* 2024) ON-pathway bright glyph lift (`on_pathway_boost`), (6) 5x5 color matrix, and (7) static 8x8 Bayer dithering.
 
-### Contactless Ocular Telemetry & PWM Safe Floor (`ocular.py`, `backlight.py`)
-- **PWM Safe Floor (`monitor_pwm_safe_floor`)**: Splits low target brightness into hardware DDC/WMI $\ge \text{floor}$ + PWM-free matrix attenuation $\lambda$.
-- **11.7 mm Iris Perspective & EAR**: Computes viewing distance $D_{\text{cm}} = (f_{\text{px}} \cdot 11.7) / (10 \cdot w_{\text{iris,px}})$ and classifies complete vs. partial blinks (`BlinkCompletenessAnalyzer`), feeding live distance into glare/shader pipelines cleanly when opted in.
+### Contactless Ocular Bio-Metrics, DEWS III Adaptation & 3-Primary Pareto / IEEE 1789 (`ocular.py`, `breaks.py`, `color_matrix.py`, `backlight.py`)
+- **Autonomic Hippus & DEWS III (`ocular.py`, `breaks.py`)**: Computes `0.04–2.0 Hz` spectral LF/HF power + `SampleEntropy` (`analyze_pupil_hippus`, strictly SNR-gated so noisy traces stay `hippus_confidence='low'`), plus TFOS DEWS III (*AJO* 2025) evaporative tear-film load (`evaporative_exposure_score`) that smoothly bounds break intervals between `[12, 20]` minutes.
+- **3-Primary H–K Melanopic Pareto Optimizer & TLM/SVM Risk (`color_matrix.py`, `backlight.py`)**: `optimize_melanopic_pareto()` finds the minimum eye-level mEDI matrix satisfying `|APCA Lc| >= min_apca_lc` and CAM16 H–K lightness `J_hk` bounds (explicitly noting the 3-primary silent-substitution mathematical rank bound vs >=4-primary lab hardware). `assess_tlm_risk()` maps `panel_dimming_type` and brightness to IEEE 1789 / CIE SVM flicker risk and safe `monitor_pwm_safe_floor`.

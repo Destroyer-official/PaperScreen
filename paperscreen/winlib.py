@@ -1046,8 +1046,8 @@ def apply_win11_window_style(
         return False
 
 
-def _capture_gdi_grid(cols: int, rows: int) -> Optional[tuple[list[float], int, int]]:
-    """Capture downsampled pre-Magnification desktop row-major Rec.709 luma in <1ms."""
+def _capture_gdi_grid(cols: int, rows: int, crop_px: int = 0) -> Optional[tuple[list[float], int, int, int, int]]:
+    """Capture downsampled (or central cropped) pre-Magnification desktop Rec.709 luma in <1ms."""
     if not IS_WINDOWS:
         return None
     u32 = user32()
@@ -1066,6 +1066,14 @@ def _capture_gdi_grid(cols: int, rows: int) -> Optional[tuple[list[float], int, 
         sh = u32.GetSystemMetrics(1)
         if sw <= 0 or sh <= 0:
             return None
+
+        if crop_px > 0:
+            cw = min(sw, max(w, int(crop_px)))
+            ch = min(sh, max(h, int(crop_px)))
+            sx = max(0, (sw - cw) // 2)
+            sy = max(0, (sh - ch) // 2)
+        else:
+            sx, sy, cw, ch = 0, 0, sw, sh
 
         hdc_mem = g32.CreateCompatibleDC(hdc_screen)
         if not hdc_mem:
@@ -1112,7 +1120,7 @@ def _capture_gdi_grid(cols: int, rows: int) -> Optional[tuple[list[float], int, 
         old_obj = g32.SelectObject(hdc_mem, hbm)
         g32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
         SRCCOPY = 0x00CC0020
-        if not g32.StretchBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, sw, sh, SRCCOPY):
+        if not g32.StretchBlt(hdc_mem, 0, 0, w, h, hdc_screen, sx, sy, cw, ch, SRCCOPY):
             return None
 
         n_pixels = w * h
@@ -1123,7 +1131,7 @@ def _capture_gdi_grid(cols: int, rows: int) -> Optional[tuple[list[float], int, 
             g = buf[idx + 1] / 255.0
             r = buf[idx + 2] / 255.0
             lumas.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
-        return lumas, sw, sh
+        return lumas, sw, sh, cw, ch
     except Exception:
         return None
     finally:
@@ -1159,7 +1167,7 @@ def sample_screen_apl(grid_size: int = 16) -> Optional[float]:
     res = _capture_gdi_grid(size, size)
     if not res:
         return None
-    lumas, _sw, _sh = res
+    lumas = res[0]
     return round(sum(lumas) / len(lumas), 4)
 
 
@@ -1170,12 +1178,22 @@ def sample_vertical_scanlines(rows: int = 256, cols: int = 8) -> Optional[tuple[
     res = _capture_gdi_grid(c, r)
     if not res:
         return None
-    lumas, sw, sh = res
+    lumas, sw, sh = res[0], res[1], res[2]
     row_means = [
         sum(lumas[row * c:(row + 1) * c]) / float(c)
         for row in range(r)
     ]
     return row_means, sw, sh
+
+
+def sample_desktop_luma_grid(size: int = 64, crop_px: int = 256) -> Optional[tuple[list[float], int, int, int, float]]:
+    """Sample a square N x N pre-Magnification desktop luma patch and return (lumas, n, sw, sh, step_px)."""
+    n = max(16, min(128, int(size)))
+    res = _capture_gdi_grid(n, n, crop_px=crop_px)
+    if not res:
+        return None
+    lumas, sw, sh, cw, _ch = res
+    return lumas, n, sw, sh, float(cw) / float(n)
 
 
 def find_tray_window() -> int:
@@ -1244,6 +1262,7 @@ __all__ = [
     "apply_win11_window_style",
     "sample_screen_apl",
     "sample_vertical_scanlines",
+    "sample_desktop_luma_grid",
     "is_foreground_fullscreen",
     "get_foreground_process_name",
     "kernel32",

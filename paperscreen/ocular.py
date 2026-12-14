@@ -84,6 +84,7 @@ class BlinkCompletenessAnalyzer:
         # Store (timestamp, is_complete)
         self._blinks: Deque[Tuple[float, bool]] = deque()
         self._distances: Deque[Tuple[float, float]] = deque()
+        self._open_ears: Deque[Tuple[float, float]] = deque()
         self._last_t: float = 0.0
         self._first_t: Optional[float] = None
 
@@ -101,6 +102,8 @@ class BlinkCompletenessAnalyzer:
 
         if distance_cm is not None and math.isfinite(distance_cm):
             self._distances.append((t, float(distance_cm)))
+        if math.isfinite(ear) and float(ear) >= self.reopen_threshold:
+            self._open_ears.append((t, float(ear)))
 
         event: Optional[str] = None
         if not self._closing:
@@ -124,6 +127,8 @@ class BlinkCompletenessAnalyzer:
             self._blinks.popleft()
         while self._distances and self._distances[0][0] < cutoff:
             self._distances.popleft()
+        while self._open_ears and self._open_ears[0][0] < cutoff:
+            self._open_ears.popleft()
 
         return event
 
@@ -160,16 +165,201 @@ class BlinkCompletenessAnalyzer:
         else:
             risk = "low"
 
+        mean_open_ear = (
+            round(statistics.mean(e for _, e in self._open_ears), 3)
+            if self._open_ears
+            else 0.30
+        )
+        evap = evaporative_exposure_score(
+            open_ear=mean_open_ear,
+            incomplete_blink_pct=inc_pct,
+            mean_ibi_sec=mean_ibi,
+            blinks_per_min=bpm if total > 0 else None,
+        )
+
         return {
             "blinks_per_min": round(bpm, 1),
             "complete_blinks": complete,
             "incomplete_blinks": incomplete,
             "incomplete_blink_pct": round(inc_pct, 1),
             "mean_ibi_sec": round(mean_ibi, 2),
+            "mean_open_ear": mean_open_ear,
             "distance_cm": med_dist,
             "accommodative_alert": accommodative_alert,
             "tfos_dry_eye_risk": risk,
+            "evaporative_load": evap["evaporative_load"],
+            "recommended_break_interval_min": evap["recommended_break_interval_min"],
+            "dews_iii_tier": evap["risk_tier"],
         }
+
+
+def sample_entropy(series: Sequence[float], m: int = 2, r_scale: float = 0.20) -> Optional[float]:
+    """Compute Sample Entropy SampEn(m, r, N) for nonlinear autonomic time-series regularity.
+
+    Returns None when length < 24 or signal variance is flat/degenerate.
+    """
+    vals = [float(x) for x in series if math.isfinite(float(x))]
+    n = len(vals)
+    if n < 24 or m < 1 or n <= m + 2:
+        return None
+    mu = sum(vals) / n
+    var = sum((x - mu) ** 2 for x in vals) / n
+    sd = math.sqrt(max(0.0, var))
+    if sd < 1e-6:
+        return None
+    r = float(r_scale) * sd
+
+    def _matches(dim: int) -> int:
+        count = 0
+        limit = n - dim
+        for i in range(limit - 1):
+            vi = vals[i : i + dim]
+            for j in range(i + 1, limit):
+                vj = vals[j : j + dim]
+                if max(abs(a - b) for a, b in zip(vi, vj)) <= r:
+                    count += 1
+        return count
+
+    b_cnt = _matches(m)
+    a_cnt = _matches(m + 1)
+    if b_cnt == 0 or a_cnt == 0:
+        return None
+    return round(max(0.0, -math.log(a_cnt / float(b_cnt))), 4)
+
+
+def analyze_pupil_hippus(pupil_series: Sequence[float], sample_hz: float = 10.0) -> dict:
+    """Analyze pupillary hippus (0.04-2 Hz) power bands and SampEn with strict SNR gating.
+
+    References:
+    - Rizzuto & Mesin (Bioengineering Dec 2025, PMC12729395): spectral hippus + entropy biomarker.
+    Low-SNR webcam traces fail the oscillation-vs-jitter gate and return `hippus_confidence='low'`
+    with `hippus_fatigue_index=None` so noisy camera data never fabricates false fatigue alerts.
+    """
+    from . import pattern_glare
+
+    vals = [float(x) for x in pupil_series if math.isfinite(float(x))]
+    n = len(vals)
+    fs = max(1.0, float(sample_hz))
+    if n < 48 or fs < 4.0:
+        return {
+            "samples": n,
+            "sample_hz": round(fs, 2),
+            "hippus_confidence": "low",
+            "snr_gated": True,
+            "hippus_snr_db": 0.0,
+            "lf_power_004_030": 0.0,
+            "hf_power_030_150": 0.0,
+            "lf_hf_ratio": 1.0,
+            "peak_freq_hz": 0.0,
+            "sample_entropy": None,
+            "hippus_fatigue_index": None,
+        }
+
+    mean_v = sum(vals) / n
+    centered = [v - mean_v for v in vals]
+    var = sum(c * c for c in centered) / n
+    diffs = sorted(abs(vals[i + 1] - vals[i]) for i in range(n - 1))
+    med_diff = diffs[len(diffs) // 2] if diffs else 0.0
+    # Smooth oscillation has variance >> step jitter^2; white noise has variance ~= 0.5 * step^2
+    noise_var = max(1e-9, 0.5 * (med_diff ** 2))
+    snr_lin = var / noise_var
+    snr_db = round(10.0 * math.log10(max(1e-6, snr_lin)), 2)
+
+    # Zero-pad to next power of 2 >= max(128, n) for clean 0.04..1.5 Hz frequency bins
+    n_fft = 128
+    while n_fft < n:
+        n_fft *= 2
+    padded = [centered[i] * (0.5 - 0.5 * math.cos(2.0 * math.pi * i / (n - 1))) for i in range(n)]
+    padded.extend([0.0] * (n_fft - n))
+
+    mags = pattern_glare.fft_1d_magnitude(padded)
+    df = fs / float(n_fft)
+    lf_power = 0.0
+    hf_power = 0.0
+    peak_f = 0.0
+    peak_p = 0.0
+    for k in range(1, n_fft // 2):
+        freq = k * df
+        if freq > 2.0:
+            break
+        p = mags[k] * mags[k]
+        if 0.04 <= freq <= 0.30:
+            lf_power += p
+        elif 0.30 < freq <= 1.50:
+            hf_power += p
+        if 0.04 <= freq <= 1.50 and p > peak_p:
+            peak_p = p
+            peak_f = freq
+
+    tot_band = lf_power + hf_power
+    lf_hf = lf_power / max(1e-9, hf_power) if tot_band > 0.0 else 1.0
+    # Require >= 4 dB SNR and real pupillary variance (>= 0.0004) so noisy quantization stays gated
+    confident = bool(var >= 0.0004 and snr_db >= 4.0 and tot_band > 1e-6)
+    samp_en = sample_entropy(centered[-min(180, n):], m=2, r_scale=0.20) if confident else None
+
+    fatigue_index: Optional[float] = None
+    if confident:
+        # Elevated LF dominance (drowsiness/parasympathetic drift) + lower SampEn -> higher fatigue
+        lf_share = lf_power / max(1e-9, tot_band)
+        en_stress = max(0.0, min(1.0, (1.6 - float(samp_en)) / 1.4)) if samp_en is not None else 0.4
+        fatigue_index = round(max(0.0, min(1.0, 0.65 * lf_share + 0.35 * en_stress)), 3)
+
+    return {
+        "samples": n,
+        "sample_hz": round(fs, 2),
+        "hippus_confidence": "ok" if confident else "low",
+        "snr_gated": not confident,
+        "hippus_snr_db": snr_db,
+        "lf_power_004_030": round(lf_power, 4),
+        "hf_power_030_150": round(hf_power, 4),
+        "lf_hf_ratio": round(min(50.0, lf_hf), 3),
+        "peak_freq_hz": round(peak_f, 3),
+        "sample_entropy": samp_en,
+        "hippus_fatigue_index": fatigue_index,
+    }
+
+
+def evaporative_exposure_score(
+    open_ear: float = 0.30,
+    incomplete_blink_pct: float = 0.0,
+    mean_ibi_sec: float = 4.0,
+    blinks_per_min: Optional[float] = None,
+) -> dict:
+    """Compute TFOS DEWS III (2025) corneal evaporative tear-film load and adaptive break bound.
+
+    Combines palpebral fissure aperture (`open_ear`), inter-blink tear exposure duration,
+    and incomplete-blink wipe deficit into normalized load [0..1] and safe break interval [12..20 min].
+    """
+    eff_ibi = float(mean_ibi_sec)
+    if eff_ibi <= 0.1 and blinks_per_min is not None and blinks_per_min > 0.5:
+        eff_ibi = 60.0 / float(blinks_per_min)
+    if eff_ibi <= 0.1:
+        eff_ibi = 4.0
+
+    palpebral_factor = max(0.35, min(1.5, 0.75 + (float(open_ear) - 0.28) * 3.0))
+    ibi_factor = max(0.40, min(2.2, eff_ibi / 4.5))
+    inc_penalty = 1.0 + 0.014 * max(0.0, float(incomplete_blink_pct))
+
+    raw = palpebral_factor * ibi_factor * inc_penalty
+    load = max(0.0, min(1.0, (raw - 0.55) / 2.2))
+
+    # Conservative DEWS III adaptive interval: 20 min baseline, gently bounds down to 12 min under stress
+    if load <= 0.35:
+        rec_min = 20
+        tier = "low"
+    elif load <= 0.65:
+        rec_min = int(round(20.0 - ((load - 0.35) / 0.30) * 4.0))
+        tier = "moderate"
+    else:
+        rec_min = int(round(16.0 - ((load - 0.65) / 0.35) * 4.0))
+        tier = "elevated"
+    rec_min = max(12, min(20, rec_min))
+
+    return {
+        "evaporative_load": round(load, 3),
+        "recommended_break_interval_min": rec_min,
+        "risk_tier": tier,
+    }
 
 
 def list_cameras() -> List[Dict[str, object]]:
@@ -437,6 +627,9 @@ __all__ = [
     "ANATOMICAL_IRIS_DIAMETER_MM",
     "distance_cm_from_iris",
     "eye_aspect_ratio",
+    "sample_entropy",
+    "analyze_pupil_hippus",
+    "evaporative_exposure_score",
     "BlinkCompletenessAnalyzer",
     "OcularCameraSession",
     "list_cameras",

@@ -48,7 +48,12 @@ DEFAULTS = {
     "pattern_glare_guard": False,   # opt-in Wilkins 1-4 cpd stripe glare spectral monitor & soft contrast trim
     "lca_blue_defocus": False,      # opt-in Swiatczak-Schaeffel Red-in-Focus blue LCA blur in GPU shader mode
     "smart_document_dark": False,   # opt-in ON/OFF local bright-document dark inversion in GPU shader mode
+    "vcd_diopters": 0.0,            # opt-in Vision-Correcting Display spherical pre-compensation (-2.0..+2.0 D)
+    "vcd_cylinder": 0.0,            # opt-in VCD astigmatic cylinder pre-compensation (-1.5..+1.5 D)
+    "vcd_axis_deg": 90,             # VCD astigmatism axis in degrees (0..180)
+    "on_pathway_boost": False,      # opt-in Poudel (2024) ON-pathway bright glyph lift for dark paper
     "shader_compositor": False,     # opt-in live DX11 Desktop Duplication + HLSL spatial shader overlay
+    "panel_dimming_type": "unknown",# dc_safe | high_freq_pwm | oled_pwm | low_freq_pwm | unknown (TLM/SVM advisor)
     "circadian_model": "classic",   # classic | dynamical (FJK99 + Komal Nature 2026 ipRGC daytime gate ODE)
     "ocular_telemetry": False,      # opt-in contactless 11.7mm iris distance + EAR incomplete blink monitor
     "ocular_camera_index": 0,       # UVC/webcam index when ocular telemetry uses camera frames
@@ -185,7 +190,13 @@ def _validate(cfg: dict) -> dict:
     out["pattern_glare_guard"] = _safe_bool(out.get("pattern_glare_guard"), DEFAULTS["pattern_glare_guard"])
     out["lca_blue_defocus"] = _safe_bool(out.get("lca_blue_defocus"), DEFAULTS["lca_blue_defocus"])
     out["smart_document_dark"] = _safe_bool(out.get("smart_document_dark"), DEFAULTS["smart_document_dark"])
+    out["vcd_diopters"] = _safe_float(out.get("vcd_diopters"), DEFAULTS["vcd_diopters"], -2.0, 2.0)
+    out["vcd_cylinder"] = _safe_float(out.get("vcd_cylinder"), DEFAULTS["vcd_cylinder"], -1.5, 1.5)
+    out["vcd_axis_deg"] = _safe_int(out.get("vcd_axis_deg"), DEFAULTS["vcd_axis_deg"], 0, 180)
+    out["on_pathway_boost"] = _safe_bool(out.get("on_pathway_boost"), DEFAULTS["on_pathway_boost"])
     out["shader_compositor"] = _safe_bool(out.get("shader_compositor"), DEFAULTS["shader_compositor"])
+    pd_str = str(out.get("panel_dimming_type", "unknown")).strip().lower()
+    out["panel_dimming_type"] = pd_str if pd_str in ("dc_safe", "high_freq_pwm", "oled_pwm", "low_freq_pwm", "unknown") else "unknown"
     cm_str = str(out.get("circadian_model", "classic")).strip().lower()
     out["circadian_model"] = cm_str if cm_str in ("classic", "dynamical") else "classic"
     out["ocular_telemetry"] = _safe_bool(out.get("ocular_telemetry"), DEFAULTS["ocular_telemetry"])

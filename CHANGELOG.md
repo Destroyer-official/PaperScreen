@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0] - 2026-12-14
+
+### Added
+- **2D Anisotropic $1/f$ Cortical Stress Tensor & ON/OFF Polarity Hygiene (`pattern_glare.py`, `winlib.py`, `daemon.py`)**: Added 2D radix-2 FFT desktop stress analysis (`analyze_2d_spectrum`, `measure_desktop_2d_stress`, `glare --2d`) extracting anisotropic $1/f$ cone residuals, `dominant_angle_deg`, and daily retinal ON/OFF polarity exposure (`polarity_stats`).
+- **Tristable Melanopsin & Skeldon–Dijk Process S Homeostat (`circadian.py`, `daemon.py`)**: Extended the coupled RK4 ODE solver with Emanuel–Do tristable melanopsin photodynamics $(R \leftrightarrow M \leftrightarrow E)$ responding to long-wave spectral ratio ($>580\text{ nm}$ photoreversal) and Skeldon–Dijk sleep pressure (`process_s`, `homeostatic_pressure_pct`) with overnight recovery.
+- **Vision-Correcting Display YUV-Luma Tikhonov & Poudel ON-Pathway DX11 Shaders (`shader_engine.py`, `config.py`, `settings_gui.py`)**: Upgraded HLSL `PAPER_PIXEL_SHADER_HLSL` (`128B` `cbuffer`) with zero-chroma-fringing YUV-luma Tikhonov optical pre-compensation (`vcd_diopters`, `vcd_cylinder`, `vcd_axis_deg`, `build_tikhonov_luma_filter`), steerable 2D `aniso_dir` 3 cpd notch, and Poudel (*J. Neurosci.* 2024) ON-pathway bright glyph lift (`on_pathway_boost`), mirrored in CPU fallback and Studio Tab 1 controls.
+- **Autonomic Pupillary Hippus & TFOS DEWS III Evaporative Break Adaptation (`ocular.py`, `breaks.py`, `daemon.py`)**: Added `analyze_pupil_hippus` (`0.04–2.0 Hz` LF/HF FFT + `sample_entropy` with strict SNR noise gate) and `evaporative_exposure_score` feeding `BreakScheduler.tick()` bounded `[12, 20]` min break adaptation and `paperscreen ocular --hippus`.
+- **3-Primary H–K Melanopic Pareto Optimizer & IEEE 1789 TLM Risk (`color_matrix.py`, `backlight.py`, `cli.py`, `settings_gui.py`)**: Added `optimize_melanopic_pareto` (`paperscreen matrix --pareto` + Studio **Pareto Min-mEDI** button) with transparent 3-primary silent-substitution rank bounds, plus `assess_tlm_risk` & `panel_dimming_type` IEEE 1789 / CIE SVM flicker profiling in Studio Tab 3/Tab 4 and `paperscreen doctor`.
+
+---
+
 ## [1.1.0] - 2026-12-14
 
 ### Added
