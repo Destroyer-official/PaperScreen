@@ -39,6 +39,7 @@ from . import (
     logger,
     mhc2,
     ocular,
+    os_display,
     paper_engine,
     pattern_glare,
     shader_engine,
@@ -831,13 +832,13 @@ class SettingsWindow:
         if not self.var_live_preview.get():
             if not self._is_engine_active():
                 try:
-                    winlib.mag_initialize()
-                    winlib.mag_set_color_effect(color_matrix.identity())
+                    os_display.restore()
                 except Exception:
                     pass
             elif spawn.is_daemon_running():
                 signals.update(preview_matrix=None)
-                winlib.post_tray_command(tray.CMD_HEADER)
+                if sys.platform == "win32":
+                    winlib.post_tray_command(tray.CMD_HEADER)
         else:
             self._schedule_live_preview()
 
@@ -988,12 +989,13 @@ class SettingsWindow:
         logger.debug(f"Settings GUI: Applying live preview (preset={cur_p}, invert={self.var_invert.get()})")
         if spawn.is_daemon_running():
             signals.update(preview_matrix=m)
-            if not winlib.post_tray_command(tray.CMD_LIVE_PREVIEW):
+            if sys.platform == "win32" and not winlib.post_tray_command(tray.CMD_LIVE_PREVIEW):
                 logger.debug("Settings GUI: Daemon running but failed to post CMD_LIVE_PREVIEW")
         else:
             try:
-                winlib.mag_initialize()
-                winlib.mag_set_color_effect(m)
+                if sys.platform == "win32":
+                    winlib.mag_initialize()
+                os_display.apply_matrix(m)
             except Exception as exc:
                 logger.warn(f"Settings GUI: Live preview direct apply failed: {exc}", exc)
 
@@ -1032,12 +1034,13 @@ class SettingsWindow:
         logger.info("Settings GUI: Window closed, releasing preview state")
         if spawn.is_daemon_running():
             signals.update(preview_matrix=None)
-            winlib.post_tray_command(tray.CMD_HEADER)
+            if sys.platform == "win32":
+                winlib.post_tray_command(tray.CMD_HEADER)
         elif not self._is_engine_active():
             try:
-                winlib.mag_initialize()
-                winlib.mag_set_color_effect(color_matrix.identity())
-                winlib.mag_uninitialize()
+                os_display.restore()
+                if sys.platform == "win32":
+                    winlib.mag_uninitialize()
             except Exception as exc:
                 logger.debug(f"Settings GUI: Revert to identity on close failed: {exc}", exc)
         self.root.destroy()
@@ -1807,24 +1810,29 @@ class SettingsWindow:
             try:
                 running = spawn.is_daemon_running()
                 j = signals.load()
-                lines.append(f"Daemon Running: {running} | Active: {j.get('active', False)} | Preset: {j.get('preset', fallback_preset)}")
-                nl = winlib.is_windows_night_light_active()
-                lines.append(f"Windows Night Light Active: {nl}")
-                targets = winlib.get_advanced_color_info()
-                for t in targets:
-                    nits = t.get("sdr_white_level_nits")
-                    nits_s = f"{nits} nits" if nits is not None else "n/a"
-                    lines.append(
-                        f"Display {t.get('name', 'Panel')}: {t.get('active_color_mode', 'SDR')} "
-                        f"({t.get('bits_per_channel', 8)}-bit, SDR_White={nits_s})"
-                    )
+                disp = os_display.probe()
+                lines.append(
+                    f"Daemon Running: {running} | Active: {j.get('active', False)} | "
+                    f"Preset: {j.get('preset', fallback_preset)} | Compositor: {disp.get('backend')}"
+                )
+                if sys.platform == "win32":
+                    nl = winlib.is_windows_night_light_active()
+                    lines.append(f"Windows Night Light Active: {nl}")
+                    targets = winlib.get_advanced_color_info()
+                    for t in targets:
+                        nits = t.get("sdr_white_level_nits")
+                        nits_s = f"{nits} nits" if nits is not None else "n/a"
+                        lines.append(
+                            f"Display {t.get('name', 'Panel')}: {t.get('active_color_mode', 'SDR')} "
+                            f"({t.get('bits_per_channel', 8)}-bit, SDR_White={nits_s})"
+                        )
                 st = ambient.status()
                 lines.append(f"Ambient Light Sensor: {st.get('lux')} lx" if st.get("available") else "Ambient Light Sensor: not present")
                 sp = shader_engine.probe_gpu_shader_pipeline()
                 lines.append(
                     f"DirectX {sp.get('feature_level')} HLSL Shader: READY (PS={sp.get('ps_dxbc_bytes')}B)"
                     if sp.get("supported")
-                    else f"DirectX 11 Shader: {sp.get('error', 'unavailable')}"
+                    else f"GPU HLSL Shader: {sp.get('error', 'Windows DirectX 11 only')}"
                 )
                 pg2 = pattern_glare.measure_desktop_2d_stress(
                     viewing_distance_cm=view_dist,
@@ -1852,7 +1860,7 @@ class SettingsWindow:
                 )
                 lines.append(
                     f"Ocular Telemetry: Cameras={oc.get('camera_count')} | OpenCV={oc.get('cv2_backend_available')} | "
-                    f"TLM={tlm['risk']} (SafeFloor={tlm['recommended_pwm_floor']}%)"
+                    f"TLM={tlm['tlm_risk']} (SafeFloor={tlm['recommended_pwm_floor']}%)"
                 )
             except Exception as exc:
                 lines.append(f"Diagnostics error: {exc}")
@@ -1976,13 +1984,14 @@ class SettingsWindow:
 
         if spawn.is_daemon_running():
             signals.update(preset=cfg["preset"], preview_matrix=None, active=True)
-            if not winlib.post_tray_command(tray.CMD_TURN_ON):
+            if sys.platform == "win32" and not winlib.post_tray_command(tray.CMD_TURN_ON):
                 paper_engine.apply(preset=cfg["preset"], set_backlight=True)
         else:
-            try:
-                winlib.mag_uninitialize()
-            except Exception:
-                pass
+            if sys.platform == "win32":
+                try:
+                    winlib.mag_uninitialize()
+                except Exception:
+                    pass
             paper_engine.apply(preset=cfg["preset"], set_backlight=True)
 
         self._highlight_preset_card()

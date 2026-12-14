@@ -64,11 +64,12 @@ paperscreen on
 ```powershell
 git clone https://github.com/Destroyer-official/PaperScreen.git
 cd PaperScreen
-python -m paperscreen on        # Windows (without building .exe)
+python -m paperscreen on        # Windows, Linux, or macOS (zero external dependencies!)
 ```
-On **Linux & macOS** (Python 3.11+ source or `pip install`):
-- **Runs natively everywhere (0 dependencies)**: Perceptual colorimetry (`matrix`, `--pareto`), CIE 203 age modeling, pure-Python **ICC v4 profile export** (`paperscreen profile --export paper.icm` for Linux `colord`/`dispwin -I` or macOS ColorSync), circadian solar & RK4 ODE (`circadian`), Pattern Glare FFT math, contactless ocular bio-metrics & hippus (`ocular --demo`, `ocular --hippus`), DEWS III break scheduler (`break --console`), XDG/macOS config (`~/.config/PaperScreen` / `~/Library/Application Support/PaperScreen`), and Linux `/sys/class/backlight` reading (`monitors`).
-- **Windows-only live OS drivers**: OS-wide DWM `MagSetFullscreenColorEffect`, DX11 HLSL overlay, DDC/WMI write control, ClearType API, and WinRT ALS require Windows 10/11 (on non-Windows systems, `on`, `doctor`, and `status` degrade cleanly without crashing).
+Platform capability matrix via **`os_display.py`**:
+- **Windows 10 / 11**: Full 5x5 DWM `MagSetFullscreenColorEffect`, DX11 HLSL spatial overlay (`GpuShaderProcessor`/`Dx11OverlayEngine`), DDC/CI + WMI backlight & VCP RGB gains, Windows 11 `MHC2` ICC association, ClearType smoothing, and WinRT toasts.
+- **macOS (`darwin`)**: Native **CoreGraphics `CGSetDisplayTransferByTable` (256-entry RGB LUTs)** for `on`/`off`/`cycle`/`toggle`/Studio live previews + `CGDisplayRestoreColorSyncSettings` on restore, `osascript` break notifications, and ColorSync ICC `.icm` export (`profile --export`).
+- **Linux (`X11` / `Wayland`)**: Native **X11 RandR 256-entry 16-bit CRTC gamma LUTs (`libXrandr.so.2`)**, automatic `xrandr --gamma/--brightness` fallback, Wayland (`hyprsunset` / `gammastep`) or pure-Python ICC v4 export (`profile --export`), `/sys/class/backlight/*` laptop brightness read/write, `notify-send` break reminders, XDG config (`~/.config/PaperScreen`), and POSIX background daemon (`daemon.pid`).
 
 *(Replace `paperscreen` with `.\PaperScreen.exe` or `python -m paperscreen` in any command below depending on your install method.)*
 

@@ -36,6 +36,7 @@ from . import (
     config,
     logger,
     ocular,
+    os_display,
     pattern_glare,
     shader_engine,
     signals,
@@ -874,7 +875,106 @@ class Daemon:
 
     # ---------------- lifecycle ----------------
 
+    def _run_posix(self) -> int:
+        """Cross-platform resident daemon loop for Linux (X11/Wayland) and macOS."""
+        import signal as pysig
+
+        if spawn.is_daemon_running():
+            logger.info("Another PaperScreen POSIX daemon instance is already running; exiting.")
+            return 0
+
+        os.makedirs(config.config_dir(), exist_ok=True)
+        pid_file = spawn._pid_path()
+        with open(pid_file, "w", encoding="utf-8") as pf:
+            pf.write(str(os.getpid()))
+
+        def _sig_handler(_signum, _frame):
+            self.stop.set()
+
+        for sig in (getattr(pysig, "SIGTERM", None), getattr(pysig, "SIGINT", None)):
+            if sig is not None:
+                try:
+                    pysig.signal(sig, _sig_handler)
+                except Exception:
+                    pass
+
+        atexit.register(_revert)
+        j = signals.load()
+        cfg = config.load()
+        preset = j.get("preset") or cfg["preset"]
+        c_state = circadian.circadian_state(cfg=cfg, ode_state=self._ode_state)
+        night = c_state["is_night"] if cfg.get("solar_circadian") else config.is_night()
+        init_m = matrix_for(preset, night, cfg=cfg, night_blend=c_state["night_blend"], melatonin_blend=c_state.get("melatonin_blend", 0.0))
+        os_display.apply_matrix(init_m)
+        self.last_matrix = init_m
+        self.current_preset, self.current_night = preset, night
+        signals.update(pid=os.getpid(), active=True, status="ready", preset=preset)
+
+        try:
+            last_check = 0.0
+            while not self.stop.is_set():
+                now = time.time()
+                if (now - last_check) >= POLL_SECONDS:
+                    last_check = now
+                    j = signals.load()
+                    live_m = j.get("preview_matrix")
+                    if live_m is not None:
+                        if live_m != self.last_matrix:
+                            os_display.apply_matrix(live_m)
+                            self.last_matrix = live_m
+                    elif j.get("status") in ("stopping", "repaired") or j.get("active") is False:
+                        self.stop.set()
+                        break
+                    else:
+                        cfg = config.load()
+                        preset = j.get("preset") or cfg["preset"]
+                        night_prelim = circadian.is_solar_night(cfg=cfg) if cfg.get("solar_circadian") else config.is_night()
+                        ode_now = self._step_persistent_ode(cfg, now, night_prelim)
+                        c_state = circadian.circadian_state(cfg=cfg, ode_state=ode_now)
+                        night = c_state["is_night"] if cfg.get("solar_circadian") else config.is_night()
+                        target = matrix_for(
+                            preset, night, cfg=cfg,
+                            night_blend=round(float(c_state["night_blend"]), 2),
+                            melatonin_blend=round(float(c_state.get("melatonin_blend", 0.0)), 2),
+                            pwm_scale=self._pwm_scale,
+                        )
+                        if target != self.last_matrix:
+                            os_display.apply_matrix(target)
+                            self.last_matrix = target
+                            self.current_preset, self.current_night = preset, night
+                            signals.update(active=True, preset=preset, applied_at=datetime.datetime.now().isoformat(timespec="seconds"))
+                        if cfg.get("breaks_enabled", True):
+                            om = self._latest_ocular_metrics if isinstance(self._latest_ocular_metrics, dict) else {}
+                            ev = self.break_scheduler.tick(
+                                enabled=True,
+                                interval_minutes=int(cfg.get("break_interval_minutes", 20)),
+                                duration_seconds=int(cfg.get("break_duration_seconds", 20)),
+                                blink_prompts=bool(cfg.get("break_blink_prompts", True)),
+                                evaporative_load=float(om.get("evaporative_load", 0.0) or 0.0),
+                                hippus_fatigue_index=om.get("hippus_fatigue_index"),
+                            )
+                            if ev and ev.get("event") == "break_prompt":
+                                toasts.show_async(ev["title"], ev["message"], reminder=True)
+                time.sleep(0.25)
+        finally:
+            self.stop.set()
+            _revert()
+            if config.load().get("restore_backlight_on_exit", True):
+                try:
+                    backlight.restore()
+                except Exception:
+                    pass
+            signals.update(active=False, pid=None, status="stopped")
+            try:
+                if os.path.isfile(pid_file):
+                    os.remove(pid_file)
+            except OSError:
+                pass
+        return 0
+
     def run(self) -> int:
+        if sys.platform != "win32":
+            return self._run_posix()
         logger.info(f"Daemon.run() invoked on PID {os.getpid()}")
         # OS-level single instance check
         k32 = winlib.kernel32()
@@ -1255,7 +1355,7 @@ class Daemon:
 
 def _revert() -> None:
     try:
-        winlib.mag_set_color_effect(color_matrix.identity())
+        os_display.restore()
     except Exception as exc:
         logger.debug(f"Revert error: {exc}")
 

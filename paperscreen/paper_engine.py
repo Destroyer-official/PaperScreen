@@ -16,29 +16,15 @@ import datetime
 import sys
 import time
 
-from . import backlight, breaks, circadian, cleartype, color_matrix, config, signals, spawn, winlib
+from . import backlight, breaks, circadian, cleartype, color_matrix, config, os_display, signals, spawn, winlib
 
 MAX_DAEMON_WAIT = 10
 
 
 def apply(preset: str = None, set_backlight: bool = True) -> dict:
-    """Activate paper mode by spawning the daemon. Returns status dict."""
+    """Activate paper mode by spawning the daemon (Windows, Linux, macOS). Returns status dict."""
     cfg = config.load()
     preset = preset or cfg["preset"]
-    if sys.platform != "win32":
-        return {
-            "preset": preset,
-            "status": "unsupported_platform",
-            "platform": sys.platform,
-            "matrix": None,
-            "backlight": None,
-            "smoothing": None,
-            "note": (
-                "Live desktop DWM Magnification & DirectX 11 overlay require Windows 10/11. "
-                "On Linux/macOS use `paperscreen profile --export paper.icm` for system ICC display LUTs, "
-                "`paperscreen settings` for Studio metrology, or `paperscreen matrix/circadian/ocular/break`."
-            ),
-        }
     if preset == "auto":
         preset = "auto"  # daemon resolves day/night matrices dynamically
 
@@ -54,8 +40,9 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
             status="ready",
             applied_at=datetime.datetime.now().isoformat(timespec="seconds"),
         )
-        from . import tray
-        winlib.post_tray_command(tray.CMD_HEADER)
+        if sys.platform == "win32":
+            from . import tray
+            winlib.post_tray_command(tray.CMD_HEADER)
         report["matrix"] = f"daemon pid {old_pid} updated" if old_pid else "daemon updated"
     else:
         signals.update(
@@ -85,11 +72,14 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
                 report["status"] = "failed"
                 return report
         else:
-            # spawn failed: fall back to in-process effect (session-lifetime)
+            # spawn failed: fall back via cross-platform OS display layer
             try:
-                winlib.mag_set_color_effect(color_matrix.preset(preset))
-                report["matrix"] = "in-process fallback (clears when this process exits)"
-                report["status"] = "fallback"
+                res_os = os_display.apply_matrix(color_matrix.preset(preset))
+                report["matrix"] = f"in-process fallback ({res_os.get('backend')})"
+                report["status"] = "fallback" if res_os.get("ok") else "failed"
+                if not res_os.get("ok"):
+                    signals.update(active=False, status="failed")
+                    return report
             except Exception as exc:
                 signals.update(active=False, status="failed")
                 report["matrix"] = f"in-process fallback failed: {exc}"
@@ -111,18 +101,15 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
         except winlib.PaperAPIError as exc:
             report["backlight"] = {"error": str(exc)}
 
-    if cfg["grayscale_smoothing"]:
+    if sys.platform == "win32" and cfg["grayscale_smoothing"]:
         report["smoothing"] = cleartype.enable_grayscale_smoothing()
 
     return report
 
 
 def release(reason: str = "manual") -> dict:
-    """Deactivate paper mode: flag off; daemon reverts matrix and exits.
+    """Deactivate paper mode: flag off; daemon reverts matrix/LUT and exits.
     Backlight + smoothing restored here (they're process-independent)."""
-    if sys.platform != "win32":
-        signals.update(active=False, pid=None, status="stopped")
-        return {"reason": reason, "status": "stopped", "matrix": "non-windows no-op", "backlight": None, "smoothing": None}
     cfg = config.load()
     report: dict = {"reason": reason, "matrix": None, "backlight": None, "smoothing": None}
 
@@ -140,10 +127,10 @@ def release(reason: str = "manual") -> dict:
             report["matrix"] = "daemon reverted and exited"
             report["status"] = "stopped"
     else:
-        # no daemon: make sure matrix is identity ourselves
+        # no daemon: restore neutral display directly on host OS
         try:
-            winlib.mag_set_color_effect(color_matrix.identity())
-            report["matrix"] = "identity set directly"
+            res_r = os_display.restore()
+            report["matrix"] = f"identity restored ({res_r.get('backend', 'os')})"
             report["status"] = "stopped"
         except winlib.PaperAPIError as exc:
             report["matrix"] = f"error: {exc}"
@@ -236,6 +223,7 @@ def status() -> dict:
         "daemon_pid": pid if daemon_running else None,
         "daemon_alive": daemon_running,
         "matrix_is_identity": is_identity,
+        "display_backend": os_display.probe(),
         "preset": active_preset,
         "applied_at": journal.get("applied_at"),
         "backlight_level": journal.get("backlight_level"),

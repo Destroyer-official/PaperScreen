@@ -10,18 +10,37 @@ import os
 import subprocess
 import sys
 
-from . import winlib
+from . import config, winlib
 
 IS_WINDOWS = sys.platform == "win32"
 
 
+def _pid_path() -> str:
+    return os.path.join(config.config_dir(), "daemon.pid")
+
+
 def start_detached(module_args: list) -> int:
-    """Start daemon detached with correct working directory and module path. Returns pid, 0 on fail."""
-    if sys.platform != "win32":
-        return 0
+    """Start daemon detached across Windows or POSIX (Linux/macOS). Returns pid, 0 on fail."""
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ)
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
+
+    if sys.platform != "win32":
+        cmdline = [sys.executable, "-m", *module_args]
+        try:
+            p = subprocess.Popen(
+                cmdline,
+                cwd=pkg_root,
+                env=env,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            return p.pid
+        except Exception:
+            return 0
 
     if getattr(sys, "frozen", False):
         cmdline = [sys.executable, *module_args]
@@ -60,9 +79,17 @@ DAEMON_MUTEX_NAME = "Local\\PaperScreenDaemonSingleInstanceMutex"
 
 
 def is_daemon_running() -> bool:
-    """Check if the PaperScreen daemon is actually running via the OS Named Mutex."""
+    """Check if the PaperScreen daemon is running (Win32 Named Mutex or POSIX PID lock)."""
     if sys.platform != "win32" or not winlib.IS_WINDOWS:
-        return False
+        pid_file = _pid_path()
+        if not os.path.isfile(pid_file):
+            return False
+        try:
+            with open(pid_file, "r", encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            return is_alive(pid)
+        except Exception:
+            return False
     k32 = winlib.kernel32()
     SYNCHRONIZE = 0x00100000
     h = k32.OpenMutexW(SYNCHRONIZE, False, DAEMON_MUTEX_NAME)
@@ -73,8 +100,14 @@ def is_daemon_running() -> bool:
 
 
 def is_alive(pid: int) -> bool:
-    if sys.platform != "win32" or not winlib.IS_WINDOWS or not pid or pid <= 0:
+    if not pid or pid <= 0:
         return False
+    if sys.platform != "win32" or not winlib.IS_WINDOWS:
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except OSError:
+            return False
     import ctypes
     from ctypes import wintypes
     k32 = winlib.kernel32()

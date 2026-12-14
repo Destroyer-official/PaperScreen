@@ -260,7 +260,7 @@ def set_brightness(
         report["set"] = []
         return report
 
-    # Independent WMI internal laptop panel adjustment
+    # Independent WMI (Windows) or Linux /sys/class/backlight adjustment
     wmi_prev = _wmi_get_brightness()
     if wmi_prev is not None:
         wmi_key = "Internal Display #1"
@@ -275,6 +275,25 @@ def set_brightness(
                 previous_by_key[wmi_key] = {"original": wmi_prev, "status": "active", "set_level": wmi_level}
         else:
             report["failed"].append({"name": wmi_key, "reason": "WMI set brightness failed"})
+    elif not winlib.IS_WINDOWS and sys.platform.startswith("linux"):
+        for idx_l, bdir in enumerate(sorted(glob.glob("/sys/class/backlight/*")), start=1):
+            bname = os.path.basename(bdir)
+            bkey = f"{bname} #{idx_l}"
+            try:
+                with open(os.path.join(bdir, "max_brightness"), "r", encoding="utf-8") as fm, \
+                     open(os.path.join(bdir, "brightness"), "r", encoding="utf-8") as fc:
+                    mx = max(1, int(fm.read().strip()))
+                    cur_raw = int(fc.read().strip())
+                prev_pct = max(0, min(100, int(round((cur_raw / float(mx)) * 100.0))))
+                tgt_pct = _resolve_monitor_level(level, offsets, bkey, bname)
+                new_raw = max(1 if tgt_pct > 0 else 0, int(round((tgt_pct / 100.0) * mx)))
+                with open(os.path.join(bdir, "brightness"), "w", encoding="utf-8") as fw:
+                    fw.write(str(new_raw))
+                report["set"].append({"name": bkey, "from": prev_pct, "to": tgt_pct, "method": "linux_sysfs"})
+                if remember and bkey not in previous_by_key:
+                    previous_by_key[bkey] = {"original": prev_pct, "status": "active", "set_level": tgt_pct}
+            except OSError:
+                continue
 
     if remember and report["set"]:
         signals.update(backlight_previous=previous_by_key, backlight_level=level)
@@ -353,6 +372,23 @@ def restore() -> dict:
                 restored_keys.add(wmi_key)
             else:
                 report["failed"].append({"name": wmi_key, "reason": "WMI restore failed"})
+
+    if sys.platform.startswith("linux") and not winlib.IS_WINDOWS:
+        for idx_l, bdir in enumerate(sorted(glob.glob("/sys/class/backlight/*")), start=1):
+            bname = os.path.basename(bdir)
+            bkey = f"{bname} #{idx_l}"
+            entry_l = previous_by_key.get(bkey)
+            prev_pct = _extract_original(entry_l)
+            if prev_pct is not None:
+                try:
+                    with open(os.path.join(bdir, "max_brightness"), "r", encoding="utf-8") as fm:
+                        mx = max(1, int(fm.read().strip()))
+                    with open(os.path.join(bdir, "brightness"), "w", encoding="utf-8") as fw:
+                        fw.write(str(max(1 if prev_pct > 0 else 0, int(round((prev_pct / 100.0) * mx)))))
+                    report["restored"].append({"name": bkey, "to": prev_pct, "method": "linux_sysfs"})
+                    restored_keys.add(bkey)
+                except OSError:
+                    report["failed"].append({"name": bkey, "reason": "linux sysfs write permission denied"})
 
     # Transactional journal update: only remove successfully restored monitors
     for rk in restored_keys:

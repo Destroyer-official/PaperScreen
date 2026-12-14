@@ -1264,16 +1264,37 @@ class FrontierV2TracksTests(unittest.TestCase):
             self.assertEqual(rc_h, 0)
 
     def test_cross_platform_non_windows_graceful_fallbacks(self):
-        from paperscreen import cleartype, paper_engine, winlib
+        from paperscreen import cleartype, os_display, paper_engine, toasts, winlib
 
+        # 1) Verify 256-entry RGB channel LUT generation preserves warmth, floor lift, ceiling, and dark polarity
+        m_paper = color_matrix.preset("paper")
+        r_lut, g_lut, b_lut = os_display.compute_channel_luts(m_paper, 256)
+        self.assertEqual(len(r_lut), 256)
+        self.assertGreater(r_lut[0], 0.05)  # charcoal black-floor lift preserved in 1D LUT
+        self.assertGreater(r_lut[-1], b_lut[-1])  # parchment warmth R > B
+
+        m_inv = color_matrix.preset("inverted_paper")
+        ri, _, _ = os_display.compute_channel_luts(m_inv, 256)
+        self.assertGreater(ri[0], ri[-1])  # inverted polarity flips black/white ramp
+
+        # 2) Verify Linux X11 xrandr fallback, daemon POSIX paths, release, notifications, and CLI
         with patch.object(sys, "platform", "linux"), \
              patch.object(winlib, "IS_WINDOWS", False), \
              patch.object(config, "config_dir", return_value=self.tmpdir.name), \
-             patch.object(signals, "config_dir", return_value=self.tmpdir.name):
+             patch.object(signals, "config_dir", return_value=self.tmpdir.name), \
+             patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False), \
+             patch("paperscreen.os_display._linux_x11_randr_apply", return_value=None), \
+             patch("paperscreen.os_display._linux_xrandr_cli_apply", return_value={"ok": True, "backend": "linux_xrandr_cli"}), \
+             patch("paperscreen.spawn.start_detached", return_value=0), \
+             patch("paperscreen.spawn.is_daemon_running", return_value=False):
             signals.clear()
             self.assertEqual(cleartype.status()["mode"], "unsupported_platform")
-            ap = paper_engine.apply("paper")
-            self.assertEqual(ap["status"], "unsupported_platform")
+            ap = paper_engine.apply("paper", set_backlight=False)
+            self.assertEqual(ap["status"], "fallback")
+            self.assertIn("linux_xrandr_cli", ap["matrix"])
+            rel = paper_engine.release()
+            self.assertEqual(rel["status"], "stopped")
+            self.assertIn("linux_xrandr_cli", rel["matrix"])
             st = paper_engine.status()
             self.assertIsNone(st["matrix_is_identity"])
             self.assertFalse(st["engine_active"])
@@ -1286,7 +1307,21 @@ class FrontierV2TracksTests(unittest.TestCase):
                 self.assertEqual(cli.main(["doctor"]), 0)
                 self.assertEqual(cli.main(["autostart", "--enable"]), 1)
 
-        # Real non-EXE config path resolution check for XDG & macOS
+        # 3) macOS CoreGraphics + osascript & Linux notify-send dispatch
+        with patch.object(sys, "platform", "darwin"), \
+             patch("paperscreen.toasts.subprocess.run") as mock_sub:
+            mock_sub.return_value = MagicMock(returncode=0)
+            self.assertTrue(toasts.show("Break", "Look away"))
+            self.assertIn("osascript", mock_sub.call_args[0][0][0])
+
+        with patch.object(sys, "platform", "linux"), \
+             patch("paperscreen.toasts.shutil.which", return_value="/usr/bin/notify-send"), \
+             patch("paperscreen.toasts.subprocess.run") as mock_sub:
+            mock_sub.return_value = MagicMock(returncode=0)
+            self.assertTrue(toasts.show("Break", "Look away"))
+            self.assertEqual(mock_sub.call_args[0][0][0], "notify-send")
+
+        # 4) Real non-EXE config path resolution check for XDG & macOS
         with patch.object(sys, "platform", "linux"), \
              patch.dict(os.environ, {"XDG_CONFIG_HOME": "/tmp/xdg_cfg"}, clear=False):
             got_lin = config.config_dir().replace("\\", "/")

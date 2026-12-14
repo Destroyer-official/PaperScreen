@@ -498,7 +498,19 @@ def doctor(repair: bool = False) -> int:
     from . import winlib
 
     if sys.platform != "win32":
+        from . import os_display
+        if repair:
+            print(f"== PaperScreen doctor --repair ({sys.platform}) ==")
+            rep_d = os_display.restore()
+            print(f"[ok] Restored neutral display color state ({rep_d.get('backend')})")
+            signals.update(active=False, pid=None, status="repaired")
+            return 0
         print(f"== PaperScreen doctor ({sys.platform}) ==")
+        disp = os_display.probe()
+        print(
+            f"[{'ok' if disp.get('live_transform_supported') else 'info'}] Live OS display transform backend: "
+            f"{disp.get('backend')} (supported={disp.get('live_transform_supported')})"
+        )
         try:
             icc = mhc2.build_paper_icc(preset_name=config.load().get("preset", "paper"))
             print(f"[ok] Pure-Python color/ICC v4 engine ready ({len(icc)} B profile generated)")
@@ -512,11 +524,9 @@ def doctor(repair: bool = False) -> int:
             print(f"[warn] Circadian check: {exc}")
         try:
             mons = backlight.list_monitors()
-            print(f"[info] Backlight sysfs interfaces detected: {len(mons)}")
+            print(f"[info] Displays/backlight interfaces detected: {len(mons)}")
         except Exception:
             pass
-        print("[info] Note: Live desktop OS color transforms (Magnification API / DX11) require Windows 10/11.")
-        print("[info] Cross-platform workflows: `matrix`, `circadian`, `ocular`, `profile --export`, `break`, `settings`.")
         print("== done ==")
         return 0
 

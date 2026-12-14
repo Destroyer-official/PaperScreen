@@ -10,7 +10,9 @@ plain Python without winrt wheels; this keeps the zero-dependency promise).
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
 import threading
 from typing import Callable, Optional
 
@@ -46,7 +48,24 @@ def _escape(s: str) -> str:
 
 
 def show(title: str, body: str, reminder: bool = False) -> bool:
-    """Show a toast. Returns True if powershell exited 0."""
+    """Show a native desktop notification on Windows, macOS, or Linux."""
+    if sys.platform == "darwin":
+        t_esc = title.replace("\\", "\\\\").replace('"', '\\"')
+        b_esc = body.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'display notification "{b_esc}" with title "{t_esc}"'
+        try:
+            return subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    if sys.platform != "win32":
+        if shutil.which("notify-send"):
+            try:
+                return subprocess.run(["notify-send", title, body], capture_output=True, timeout=5).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        return False
+
     scenario = "reminder" if reminder else "default"
     # reminder scenario keeps the toast in Action Center until dismissed
     script = _PS_TEMPLATE.format(title=_escape(title), body=_escape(body), scenario=scenario)
