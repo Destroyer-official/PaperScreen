@@ -56,10 +56,16 @@ def apply(preset: str = None, set_backlight: bool = True) -> dict:
         pid = spawn.start_detached(target_args)
         if pid:
             daemon_ready = False
-            deadline = time.time() + MAX_DAEMON_WAIT
+            # Frozen --onefile PyInstaller binaries unpack to %TEMP% before starting Python.
+            wait_secs = max(MAX_DAEMON_WAIT, 25) if getattr(sys, "frozen", False) else MAX_DAEMON_WAIT
+            deadline = time.time() + wait_secs
+            # Give a freshly launched process a brief grace window before checking liveness.
+            grace_until = time.time() + 1.5
             while time.time() < deadline:
                 if spawn.is_daemon_running():
                     daemon_ready = True
+                    break
+                if time.time() > grace_until and not spawn.is_alive(pid):
                     break
                 time.sleep(0.1)
 
@@ -138,8 +144,19 @@ def release(reason: str = "manual") -> dict:
 
     if cfg.get("restore_backlight_on_exit", True):
         try:
-            report["backlight"] = backlight.restore()
+            pre_j = signals.load()
+            bl_rep = backlight.restore()
+            if (
+                not bl_rep.get("restored")
+                and not bl_rep.get("failed")
+                and not bl_rep.get("pending")
+                and isinstance(pre_j.get("last_backlight_restore"), dict)
+            ):
+                bl_rep = pre_j["last_backlight_restore"]
+            report["backlight"] = bl_rep
             vcp_rep = backlight.restore_rgb_gains()
+            if not vcp_rep.get("restored") and not vcp_rep.get("failed") and isinstance(pre_j.get("last_vcp_restore"), dict):
+                vcp_rep = pre_j["last_vcp_restore"]
             if vcp_rep.get("restored") or vcp_rep.get("failed"):
                 report["vcp_rgb"] = vcp_rep
         except winlib.PaperAPIError as exc:
@@ -153,9 +170,9 @@ def release(reason: str = "manual") -> dict:
         report["smoothing"] = f"error: {exc}"
 
     if report.get("status") != "timeout":
-        signals.update(active=False, pid=None, status="stopped")
+        signals.update(active=False, pid=None, status="stopped", last_backlight_restore=None, last_vcp_restore=None)
     else:
-        signals.update(status="timeout")
+        signals.update(status="timeout", last_backlight_restore=None, last_vcp_restore=None)
     return report
 
 

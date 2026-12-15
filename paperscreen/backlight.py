@@ -37,17 +37,66 @@ class MonitorBrightness:
 # WMI Fallback for Internal Laptop Displays
 # ---------------------------------------------------------------------------
 
+_INTERNAL_OUTPUT_TECHS = frozenset({
+    6,           # DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+    11,          # DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED (eDP)
+    13,          # DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+    0x80000000,  # DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+    0xFFFFFFFF,  # DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER
+})
+
+
+def _has_internal_panel() -> bool:
+    """Fast (<2 ms) CCD check whether an internal/embedded laptop panel is active.
+
+    Falls back to True if CCD enumeration is unavailable/mocked so WMI still runs.
+    """
+    if not winlib.IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = winlib.user32()
+        if not hasattr(u32, "GetDisplayConfigBufferSizes") or not hasattr(u32, "QueryDisplayConfig"):
+            return True
+        path_count = wintypes.UINT()
+        mode_count = wintypes.UINT()
+        if u32.GetDisplayConfigBufferSizes(
+            winlib.QDC_ONLY_ACTIVE_PATHS, ctypes.byref(path_count), ctypes.byref(mode_count)
+        ) != 0 or path_count.value == 0:
+            return True
+        paths = (winlib.DISPLAYCONFIG_PATH_INFO * path_count.value)()
+        modes = (ctypes.c_byte * (mode_count.value * 64))()
+        if u32.QueryDisplayConfig(
+            winlib.QDC_ONLY_ACTIVE_PATHS,
+            ctypes.byref(path_count),
+            paths,
+            ctypes.byref(mode_count),
+            modes,
+            None,
+        ) != 0:
+            return True
+        for i in range(path_count.value):
+            tech = int(paths[i].targetInfo.outputTechnology) & 0xFFFFFFFF
+            if tech in _INTERNAL_OUTPUT_TECHS:
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def _wmi_get_brightness() -> Optional[int]:
     """Query internal laptop display brightness via WMI (Windows only)."""
-    if not winlib.IS_WINDOWS:
+    if not winlib.IS_WINDOWS or not _has_internal_panel():
         return None
     try:
         cmd = [
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
             "(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction Stop).CurrentBrightness"
         ]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3, creationflags=flags)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=flags)
         if res.returncode == 0 and res.stdout.strip().isdigit():
             return int(res.stdout.strip())
     except Exception as exc:
@@ -57,16 +106,16 @@ def _wmi_get_brightness() -> Optional[int]:
 
 def _wmi_set_brightness(level: int) -> bool:
     """Set internal laptop display brightness via WMI (Windows only)."""
-    if not winlib.IS_WINDOWS:
+    if not winlib.IS_WINDOWS or not _has_internal_panel():
         return False
     level = max(0, min(100, int(level)))
     try:
         cmd = [
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
             f"(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop) | ForEach-Object {{ $_.WmiSetBrightness(0, {level}) }}"
         ]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=4, creationflags=flags)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=flags)
         return res.returncode == 0
     except Exception as exc:
         logger.debug(f"WMI brightness set: {exc}")

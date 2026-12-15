@@ -41,6 +41,28 @@ ALL_PRESETS = [
 ]
 
 
+def _detach_standalone_frozen_console() -> None:
+    """Hide Explorer-spawned console window when PaperScreen.exe is double-clicked."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        hwnd = k32.GetConsoleWindow()
+        if not hwnd:
+            return
+        pids = (ctypes.c_uint * 16)()
+        count = k32.GetConsoleProcessList(pids, 16)
+        # Double-clicking a --onefile EXE attaches only the bootloader + payload (<= 2).
+        # Interactive terminals (PowerShell/cmd/Windows Terminal) have > 2 attached processes.
+        if 0 < count <= 2:
+            u32.ShowWindow(hwnd, 0)  # SW_HIDE
+            k32.FreeConsole()
+    except Exception:
+        pass
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="paperscreen",
@@ -56,7 +78,7 @@ def main(argv=None) -> int:
         action="store_true",
         help="enable verbose debug logging to console",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_on = sub.add_parser("on", help="activate paper mode (runs daemon with system tray)")
     p_on.add_argument("--preset", choices=ALL_PRESETS, default=None)
@@ -130,8 +152,8 @@ def main(argv=None) -> int:
     p_cfg.add_argument("--show", action="store_true", help="show current validated configuration JSON")
     p_cfg.add_argument("--get", default=None, metavar="KEY", help="get a single configuration value")
     p_cfg.add_argument(
-        "--set", action="append", default=None, metavar="KEY=VALUE",
-        help="set config key (repeatable), then show config",
+        "--set", action="extend", nargs="+", default=None, metavar="KEY=VALUE",
+        help="set one or more config keys, then show config",
     )
     p_cfg.add_argument("--gui", action="store_true", help="open visual preferences GUI")
 
@@ -152,6 +174,18 @@ def main(argv=None) -> int:
         logger.enable_console_logging(level="DEBUG")
     elif args.command == "settings":
         logger.enable_console_logging(level="DEBUG")
+
+    if args.command is None:
+        if argv is None and len(sys.argv) <= 1:
+            _detach_standalone_frozen_console()
+        logger.enable_console_logging(level="DEBUG")
+        try:
+            from . import settings_gui
+            return settings_gui.open_settings_gui()
+        except Exception as exc:
+            logger.debug(f"Studio GUI launch skipped ({exc}); printing CLI help")
+            parser.print_help()
+            return 0
 
     if args.command == "daemon":
         from . import daemon
@@ -192,7 +226,7 @@ def main(argv=None) -> int:
     if args.command == "on":
         report = paper_engine.apply(preset=args.preset, set_backlight=not args.no_backlight)
         _print(report)
-        return 0
+        return 1 if report.get("status") == "failed" else 0
 
     if args.command == "off":
         _print(paper_engine.release())

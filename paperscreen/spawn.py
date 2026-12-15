@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from typing import Optional
 
 from . import config, winlib
 
@@ -19,11 +20,41 @@ def _pid_path() -> str:
     return os.path.join(config.config_dir(), "daemon.pid")
 
 
+def clean_subprocess_env(pkg_root: Optional[str] = None) -> dict:
+    """Build sanitized child environment, stripping PyInstaller _MEI* temp bindings."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        mei = getattr(sys, "_MEIPASS", None)
+        for key in list(env.keys()):
+            if key == "_MEIPASS2" or key.startswith("_PYI_"):
+                env.pop(key, None)
+        if mei:
+            mei_norm = os.path.normcase(os.path.normpath(mei))
+            for var in ("TCL_LIBRARY", "TK_LIBRARY"):
+                val = env.get(var)
+                if val and os.path.normcase(os.path.normpath(val)).startswith(mei_norm):
+                    env.pop(var, None)
+            for path_var in ("PATH", "PYTHONPATH"):
+                raw = env.get(path_var)
+                if raw:
+                    kept = [
+                        p for p in raw.split(os.pathsep)
+                        if p and not os.path.normcase(os.path.normpath(p)).startswith(mei_norm)
+                    ]
+                    if kept:
+                        env[path_var] = os.pathsep.join(kept)
+                    else:
+                        env.pop(path_var, None)
+    else:
+        root = pkg_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
+    return env
+
+
 def start_detached(module_args: list) -> int:
     """Start daemon detached across Windows or POSIX (Linux/macOS). Returns pid, 0 on fail."""
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    env = dict(os.environ)
-    env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
+    env = clean_subprocess_env(pkg_root)
 
     if sys.platform != "win32":
         cmdline = [sys.executable, "-m", *module_args]
@@ -136,6 +167,7 @@ def is_alive(pid: int) -> bool:
 
 
 __all__ = [
+    "clean_subprocess_env",
     "start_detached",
     "is_daemon_running",
     "is_alive",

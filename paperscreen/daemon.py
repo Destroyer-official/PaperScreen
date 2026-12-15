@@ -959,12 +959,20 @@ class Daemon:
         finally:
             self.stop.set()
             _revert()
+            last_bl = None
+            last_vcp = None
             if config.load().get("restore_backlight_on_exit", True):
                 try:
-                    backlight.restore()
+                    last_bl = backlight.restore()
+                    last_vcp = backlight.restore_rgb_gains()
                 except Exception:
                     pass
-            signals.update(active=False, pid=None, status="stopped")
+            upd_kwargs = dict(active=False, pid=None, status="stopped")
+            if isinstance(last_bl, dict) and (last_bl.get("restored") or last_bl.get("failed") or last_bl.get("pending")):
+                upd_kwargs["last_backlight_restore"] = last_bl
+            if isinstance(last_vcp, dict) and (last_vcp.get("restored") or last_vcp.get("failed")):
+                upd_kwargs["last_vcp_restore"] = last_vcp
+            signals.update(**upd_kwargs)
             try:
                 if os.path.isfile(pid_file):
                     os.remove(pid_file)
@@ -1335,17 +1343,24 @@ class Daemon:
             self.stop.set()
             _revert()
             cfg = config.load()
+            last_bl = None
+            last_vcp = None
             if cfg.get("restore_backlight_on_exit", True):
                 try:
-                    backlight.restore()
-                    backlight.restore_rgb_gains()
+                    last_bl = backlight.restore()
+                    last_vcp = backlight.restore_rgb_gains()
                 except Exception as exc:
                     logger.debug(f"Daemon cleanup backlight restore: {exc}")
             try:
                 cleartype.restore_previous()
             except Exception as exc:
                 logger.debug(f"Daemon cleanup cleartype restore: {exc}")
-            signals.update(active=False, pid=None, status="stopped")
+            upd_kwargs = dict(active=False, pid=None, status="stopped")
+            if isinstance(last_bl, dict) and (last_bl.get("restored") or last_bl.get("failed") or last_bl.get("pending")):
+                upd_kwargs["last_backlight_restore"] = last_bl
+            if isinstance(last_vcp, dict) and (last_vcp.get("restored") or last_vcp.get("failed")):
+                upd_kwargs["last_vcp_restore"] = last_vcp
+            signals.update(**upd_kwargs)
             if h_mutex:
                 k32.ReleaseMutex(h_mutex)
                 k32.CloseHandle(h_mutex)

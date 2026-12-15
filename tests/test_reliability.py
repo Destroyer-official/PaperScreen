@@ -818,6 +818,81 @@ class FrozenExecutableRoutingTests(unittest.TestCase):
             self.assertIn('"C:\\Program Files\\PaperScreen\\PaperScreen.exe" on', val)
             self.assertNotIn("-m", val)
 
+    def test_no_args_launches_studio_gui(self):
+        """Running PaperScreen.exe / paperscreen with no command launches Studio GUI."""
+        from paperscreen import cli
+        with patch("paperscreen.settings_gui.open_settings_gui", return_value=0) as mock_gui:
+            rc = cli.main([])
+            self.assertEqual(rc, 0)
+            mock_gui.assert_called_once()
+
+    def test_config_set_accepts_multiple_pairs(self):
+        """`config --set k1=v1 k2=v2` parses and validates multiple KEY=VALUE arguments."""
+        from paperscreen import cli
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(config, "config_dir", return_value=tmpdir):
+                rc = cli.main(["config", "--set", "kelvin=3800", "melanopic_guard=true", "preset=sepia"])
+                self.assertEqual(rc, 0)
+                cfg = config.load()
+                self.assertEqual(cfg["kelvin"], 3800)
+                self.assertTrue(cfg["melanopic_guard"])
+                self.assertEqual(cfg["preset"], "sepia")
+
+    def test_spawn_clean_subprocess_env_strips_pyinstaller_vars(self):
+        """Frozen detached children must not inherit _MEIPASS2/_PYI_* or _MEIPASS temp paths."""
+        from paperscreen import spawn
+        mei_dir = r"C:\Users\des\AppData\Local\Temp\_MEI12345"
+        fake_env = {
+            "_MEIPASS2": mei_dir,
+            "_PYI_APPLICATION_HOME_DIR": mei_dir,
+            "TCL_LIBRARY": os.path.join(mei_dir, "tcl"),
+            "TK_LIBRARY": os.path.join(mei_dir, "tk"),
+            "PATH": mei_dir + os.pathsep + r"C:\Windows\System32",
+            "SYSTEMROOT": r"C:\Windows",
+        }
+        with patch.object(spawn.sys, "frozen", True, create=True), \
+             patch.object(spawn.sys, "_MEIPASS", mei_dir, create=True), \
+             patch.dict(os.environ, fake_env, clear=True):
+            cleaned = spawn.clean_subprocess_env()
+            self.assertNotIn("_MEIPASS2", cleaned)
+            self.assertNotIn("_PYI_APPLICATION_HOME_DIR", cleaned)
+            self.assertNotIn("TCL_LIBRARY", cleaned)
+            self.assertNotIn("TK_LIBRARY", cleaned)
+            self.assertEqual(cleaned.get("PATH"), r"C:\Windows\System32")
+
+    def test_release_surfaces_daemon_backlight_restore_report(self):
+        """`off` preserves the hardware restore report recorded by daemon shutdown."""
+        from paperscreen import paper_engine
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(config, "config_dir", return_value=tmpdir), \
+                 patch.object(signals, "config_dir", return_value=tmpdir):
+                saved_report = {"restored": [{"name": "Monitor #1", "to": 100, "method": "ddc"}], "failed": [], "pending": []}
+                signals.update(active=False, status="stopped", last_backlight_restore=saved_report)
+                with patch("paperscreen.spawn.is_daemon_running", return_value=False), \
+                     patch("paperscreen.os_display.restore", return_value={"backend": "mock"}), \
+                     patch("paperscreen.backlight.restore", return_value={"restored": [], "failed": [], "pending": []}), \
+                     patch("paperscreen.backlight.restore_rgb_gains", return_value={"restored": [], "failed": []}), \
+                     patch("paperscreen.cleartype.restore_previous", return_value={"ok": True, "changed": False}):
+                    rep = paper_engine.release()
+                self.assertEqual(rep["backlight"], saved_report)
+                self.assertIsNone(signals.load().get("last_backlight_restore"))
+
+    def test_apply_aborts_early_when_detached_process_dies(self):
+        """`apply()` should abort promptly rather than sleeping full timeout if daemon dies."""
+        from paperscreen import paper_engine
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(config, "config_dir", return_value=tmpdir), \
+                 patch.object(signals, "config_dir", return_value=tmpdir), \
+                 patch("paperscreen.spawn.is_daemon_running", return_value=False), \
+                 patch("paperscreen.spawn.start_detached", return_value=99999), \
+                 patch("paperscreen.spawn.is_alive", return_value=False):
+                t0 = time.monotonic()
+                rep = paper_engine.apply(set_backlight=False)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(rep["status"], "failed")
+                self.assertLess(elapsed, 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

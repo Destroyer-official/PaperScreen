@@ -46,6 +46,7 @@ paperscreen = "paperscreen.cli:main"
 
 [project.gui-scripts]
 paperscreen-tray = "paperscreen.daemon:daemon_main"
+paperscreen-gui = "paperscreen.settings_gui:open_settings_gui"
 
 [project.urls]
 Homepage = "https://github.com/Destroyer-official/PaperScreen"

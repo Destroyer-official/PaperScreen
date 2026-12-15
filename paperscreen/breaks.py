@@ -317,6 +317,10 @@ def run(interval_minutes: int = 20, duration_seconds: int = 20,
 
 def run_detached(interval_minutes: int, duration_seconds: int) -> int:
     """Spawn a detached break timer via pythonw or frozen executable (no console flash)."""
+    from . import spawn
+
+    pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = spawn.clean_subprocess_env(pkg_root)
     if getattr(sys, "frozen", False):
         exe = sys.executable
         args = [
@@ -335,14 +339,16 @@ def run_detached(interval_minutes: int, duration_seconds: int) -> int:
             "--duration", str(duration_seconds),
             "--console-quiet",
         ]
-        cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cwd = pkg_root
 
     try:
         subprocess.Popen(
             args,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
             cwd=cwd,
+            close_fds=True,
         )
         return 0
     except OSError:
